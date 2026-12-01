@@ -1,0 +1,2847 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>萬用標籤小幫手</title>
+
+    <!-- 載入 React、Babel、Tailwind、SweetAlert2 與 SheetJS (支援 Excel/CSV 匯入) -->
+    <script crossorigin src="https://unpkg.com/react@18.2.0/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18.2.0/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone@7.23.6/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com/3.4.3"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11.10.8"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+    <style>
+        input[type="number"]::-webkit-outer-spin-button,
+        input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+        input[type="number"] { -moz-appearance: textfield; }
+        /* 溫暖的米色背景，讓右側預覽區看起來像舒服的木桌 */
+        body { font-family: '微軟正黑體', sans-serif; background-color: #f8f6f0; margin: 0; display: flex; height: 100vh; overflow: hidden; }
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #64748b; border-radius: 10px; }
+
+        .ticket-text {
+            font-family: 'DFKai-SB', 'BiauKai', '標楷體', serif;
+            line-height: 1.25;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+
+        @media print {
+            @page { size: A4 portrait; margin: 0; }
+            body { background-color: white; height: auto; overflow: visible; display: block; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .no-print { display: none !important; }
+            .print-area { padding: 0 !important; overflow: visible !important; display: block !important; gap: 0 !important; }
+            .print-page { box-shadow: none !important; margin: 0 !important; page-break-after: always; break-after: page; }
+            .print-page:last-child { page-break-after: auto; break-after: auto; }
+            .ticket { border: none !important; }
+            .cert-pages-container { display: block !important; padding: 0 !important; gap: 0 !important; }
+            .cert-zoom-wrapper { width: auto !important; height: auto !important; margin: 0 !important; }
+            .cert-zoom-target { transform: none !important; }
+        }
+    </style>
+</head>
+<body>
+    <div id="root" class="w-full h-full flex"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // 學校共用 Google Apps Script 雲端試算表同步網址
+        const DEFAULT_CLOUD_API_URL = "https://script.google.com/macros/s/AKfycbyB0-6ea2sarirBvcdIaTnMUJA6U9eKZ47wEGOMYc1qRI50i2-WZQn0AZ23_-XsScWuOw/exec";
+
+        // 安全讀取與寫入 localStorage（避免在 Google 協作平台沙盒或無痕模式下報錯）
+        const safeGetItem = (key) => {
+            try { return localStorage.getItem(key); } catch (e) { return null; }
+        };
+        const safeSetItem = (key, value) => {
+            try { localStorage.setItem(key, value); } catch (e) {}
+        };
+
+        // 預設版面設定
+        const DEFAULT_CONFIG = {
+            mode: 'label', // 'label' (標籤列印) | 'certificate' (獎狀套印)
+            orientation: 'portrait', // 'portrait' (A4直式 210x297) | 'landscape' (A4橫式 297x210)
+            blocks: [
+                { id: 'block_1', text: "500201 彰化縣彰化市中山路二段416號", size: 18, align: "left", bold: true, color: "#000000", x: 25, y: 55, w: 160, writingMode: "horizontal-tb" },
+                { id: 'block_2', text: "學管科 承辦人 收", size: 24, align: "left", bold: true, color: "#000000", x: 25, y: 105, w: 160, writingMode: "horizontal-tb" },
+                { id: 'block_3', text: "（核銷憑證）", size: 16, align: "left", bold: true, color: "#000000", x: 25, y: 160, w: 160, writingMode: "horizontal-tb" }
+            ],
+            skipCount: 0,
+            printCount: 1,
+            cols: 2,
+            rows: 8,
+            colGap: 2,
+            rowGap: 0,
+            marginTop: 12.9,
+            marginBottom: 12.9,
+            marginLeft: 5,
+            marginRight: 5,
+            customWidth: "",
+            customHeight: "",
+            bgImageUrl: ""
+        };
+
+        // 常用獎狀與標籤快速文字色票
+        const QUICK_COLORS = [
+            { name: '經典黑', value: '#000000' },
+            { name: '喜氣紅', value: '#b91c1c' },
+            { name: '朱砂紅', value: '#dc2626' },
+            { name: '榮耀金', value: '#b45309' },
+            { name: '典雅藍', value: '#1d4ed8' },
+            { name: '翡翠綠', value: '#15803d' },
+            { name: '尊榮紫', value: '#6d28d9' },
+            { name: '深灰棕', value: '#44403c' }
+        ];
+
+        // 將舊版固定三區塊格式自動轉換為新版動態 blocks 陣列，確保雲端與匯入檔向下相容
+        const normalizeConfig = (raw) => {
+            if (!raw || typeof raw !== 'object') {
+                return { ...DEFAULT_CONFIG, blocks: DEFAULT_CONFIG.blocks.map(b => ({ ...b })) };
+            }
+            let normalizedBlocks;
+            if (Array.isArray(raw.blocks) && raw.blocks.length > 0) {
+                normalizedBlocks = raw.blocks.map((b, idx) => ({
+                    id: b.id || `block_${idx + 1}_${Date.now()}`,
+                    text: b.text !== undefined ? String(b.text) : '',
+                    size: Number(b.size) || 16,
+                    align: b.align || 'left',
+                    bold: b.bold !== undefined ? Boolean(b.bold) : true,
+                    color: b.color || '#000000',
+                    x: b.x !== undefined && b.x !== '' ? Number(b.x) : 25,
+                    y: b.y !== undefined && b.y !== '' ? Number(b.y) : (55 + idx * 40),
+                    w: b.w !== undefined && b.w !== '' ? Number(b.w) : 160,
+                    writingMode: b.writingMode || 'horizontal-tb'
+                }));
+            } else {
+                const fallbackAlign = raw.isCenter ? 'center' : 'left';
+                normalizedBlocks = [
+                    {
+                        id: 'block_1',
+                        text: raw.text1 !== undefined ? raw.text1 : DEFAULT_CONFIG.blocks[0].text,
+                        size: Number(raw.size1) || 18,
+                        align: raw.align1 || fallbackAlign,
+                        bold: raw.bold1 !== undefined ? raw.bold1 : true,
+                        color: '#000000',
+                        x: 25, y: 55, w: 160, writingMode: 'horizontal-tb'
+                    },
+                    {
+                        id: 'block_2',
+                        text: raw.text2 !== undefined ? raw.text2 : DEFAULT_CONFIG.blocks[1].text,
+                        size: Number(raw.size2) || 24,
+                        align: raw.align2 || fallbackAlign,
+                        bold: raw.bold2 !== undefined ? raw.bold2 : true,
+                        color: '#000000',
+                        x: 25, y: 105, w: 160, writingMode: 'horizontal-tb'
+                    },
+                    {
+                        id: 'block_3',
+                        text: raw.text3 !== undefined ? raw.text3 : DEFAULT_CONFIG.blocks[2].text,
+                        size: Number(raw.size3) || 16,
+                        align: raw.align3 || fallbackAlign,
+                        bold: raw.bold3 !== undefined ? raw.bold3 : true,
+                        color: '#000000',
+                        x: 25, y: 160, w: 160, writingMode: 'horizontal-tb'
+                    }
+                ];
+            }
+
+            return {
+                ...DEFAULT_CONFIG,
+                ...raw,
+                mode: raw.mode === 'certificate' ? 'certificate' : 'label',
+                orientation: raw.orientation === 'landscape' ? 'landscape' : 'portrait',
+                blocks: normalizedBlocks,
+                customWidth: raw.customWidth !== undefined ? raw.customWidth : "",
+                customHeight: raw.customHeight !== undefined ? raw.customHeight : "",
+                bgImageUrl: raw.bgImageUrl ? String(raw.bgImageUrl) : ""
+            };
+        };
+
+        // 自動轉換圖片網址（支援將 Google 雲端硬碟分享連結轉為可直接顯示的圖片網址）
+        const normalizeImageUrl = (rawUrl) => {
+            const trimmed = String(rawUrl || '').trim();
+            if (!trimmed) return '';
+            const driveFileMatch = trimmed.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+            if (driveFileMatch) {
+                return `https://lh3.googleusercontent.com/d/${driveFileMatch[1]}`;
+            }
+            const driveOpenMatch = trimmed.match(/drive\.google\.com\/(?:open|uc)\?.*id=([a-zA-Z0-9_-]+)/);
+            if (driveOpenMatch) {
+                return `https://lh3.googleusercontent.com/d/${driveOpenMatch[1]}`;
+            }
+            return trimmed;
+        };
+
+        // 簡易 CSV 解析器（支援雙引號與儲存格內換行/逗號）
+        const parseCsvToMatrix = (csvText) => {
+            const rows = [];
+            let currentRow = [];
+            let currentCell = '';
+            let inQuotes = false;
+            const text = csvText.replace(/^\uFEFF/, ''); // 移除 UTF-8 BOM
+
+            for (let i = 0; i < text.length; i++) {
+                const char = text[i];
+                const nextChar = text[i + 1];
+                if (inQuotes) {
+                    if (char === '"' && nextChar === '"') {
+                        currentCell += '"';
+                        i++;
+                    } else if (char === '"') {
+                        inQuotes = false;
+                    } else {
+                        currentCell += char;
+                    }
+                } else {
+                    if (char === '"') {
+                        inQuotes = true;
+                    } else if (char === ',') {
+                        currentRow.push(currentCell);
+                        currentCell = '';
+                    } else if (char === '\r' && nextChar === '\n') {
+                        currentRow.push(currentCell);
+                        rows.push(currentRow);
+                        currentRow = [];
+                        currentCell = '';
+                        i++;
+                    } else if (char === '\n' || char === '\r') {
+                        currentRow.push(currentCell);
+                        rows.push(currentRow);
+                        currentRow = [];
+                        currentCell = '';
+                    } else {
+                        currentCell += char;
+                    }
+                }
+            }
+            if (currentCell !== '' || currentRow.length > 0) {
+                currentRow.push(currentCell);
+                rows.push(currentRow);
+            }
+            return rows.filter(r => r.some(c => String(c).trim() !== ''));
+        };
+
+        // HTML 逸出工具（供獨立列印頁使用）
+        const escapeHtml = (str) => {
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        };
+
+        const App = () => {
+            const [config, setConfig] = useState(() => {
+                const saved = safeGetItem('labelPrinter_currentConfig');
+                if (saved) {
+                    try {
+                        return normalizeConfig(JSON.parse(saved));
+                    } catch (e) {
+                        return normalizeConfig(null);
+                    }
+                }
+                return normalizeConfig(null);
+            });
+
+            const [presets, setPresets] = useState(() => {
+                const saved = safeGetItem('labelPrinter_presets');
+                try { return saved ? JSON.parse(saved) : []; } catch (e) { return []; }
+            });
+
+            const [selectedPresetId, setSelectedPresetId] = useState(() => {
+                return safeGetItem('labelPrinter_selectedId') || '';
+            });
+
+            const [rawData, setRawData] = useState(() => safeGetItem('labelPrinter_rawData') || '');
+            const [excelData, setExcelData] = useState(() => {
+                const saved = safeGetItem('labelPrinter_excelData');
+                try { return saved ? JSON.parse(saved) : []; } catch (e) { return []; }
+            });
+            const [excelHeaders, setExcelHeaders] = useState(() => {
+                const saved = safeGetItem('labelPrinter_excelHeaders');
+                try { return saved ? JSON.parse(saved) : []; } catch (e) { return []; }
+            });
+
+            // 雲端同步狀態
+            const [cloudStatus, setCloudStatus] = useState('loading'); // 'loading' | 'synced' | 'error'
+            const [isSyncing, setIsSyncing] = useState(false);
+
+            // 試算表編輯彈窗狀態
+            const [isDataModalOpen, setIsDataModalOpen] = useState(false);
+            const [tempExcelData, setTempExcelData] = useState([]);
+            const [gsheetUrl, setGsheetUrl] = useState('');
+            const [gsheetName, setGsheetName] = useState('');
+            const [isLoadingSheet, setIsLoadingSheet] = useState(false);
+            const sheetFileInputRef = useRef(null);
+
+            const [activeCell, setActiveCell] = useState(null);
+            const [highlightedRow, setHighlightedRow] = useState(null);
+            const [highlightedCol, setHighlightedCol] = useState(null);
+            const rowTimeoutRef = useRef(null);
+            const colTimeoutRef = useRef(null);
+
+            // 動態區塊輸入框參考、聚焦狀態、排版折疊與 JSON 匯入參照
+            const inputRefs = useRef({});
+            const [focusedLine, setFocusedLine] = useState(null);
+            const [isLayoutExpanded, setIsLayoutExpanded] = useState(false);
+            const importFileInputRef = useRef(null);
+
+            // 獎狀模式專用：空白獎狀底圖對位（本機上傳僅暫存於本次工作階段；圖片網址可隨自訂格式存檔）與拖曳定位狀態
+            const [bgImage, setBgImage] = useState(null);
+            const [bgUrlInput, setBgUrlInput] = useState(() => config.bgImageUrl || '');
+            const [bgOpacity, setBgOpacity] = useState(0.55);
+            const [printBgImage, setPrintBgImage] = useState(false);
+            const [selectedBlockId, setSelectedBlockId] = useState(null);
+            const [dragInfo, setDragInfo] = useState(null);
+            const [certZoom, setCertZoom] = useState(0.8);
+            const [certPreviewLayout, setCertPreviewLayout] = useState('grid'); // 'grid' (格狀並排) | 'single' (單欄垂直)
+            const bgFileInputRef = useRef(null);
+            const firstCertPageRef = useRef(null);
+            const printAreaRef = useRef(null);
+
+            const activeBgImage = bgImage || config.bgImageUrl || null;
+
+            useEffect(() => {
+                setBgUrlInput(config.bgImageUrl || '');
+            }, [config.bgImageUrl]);
+
+            useEffect(() => { safeSetItem('labelPrinter_currentConfig', JSON.stringify(config)); }, [config]);
+            useEffect(() => { safeSetItem('labelPrinter_presets', JSON.stringify(presets)); }, [presets]);
+            useEffect(() => { safeSetItem('labelPrinter_selectedId', selectedPresetId); }, [selectedPresetId]);
+            useEffect(() => { safeSetItem('labelPrinter_rawData', rawData); }, [rawData]);
+            useEffect(() => { safeSetItem('labelPrinter_excelData', JSON.stringify(excelData)); }, [excelData]);
+            useEffect(() => { safeSetItem('labelPrinter_excelHeaders', JSON.stringify(excelHeaders)); }, [excelHeaders]);
+
+            // 啟動時自動向學校共用 Google Apps Script 讀取雲端格式清單
+            const fetchCloudPresets = async (showToast = false) => {
+                if (!DEFAULT_CLOUD_API_URL) return;
+                setIsSyncing(true);
+                setCloudStatus('loading');
+                try {
+                    const res = await fetch(`${DEFAULT_CLOUD_API_URL}?action=list&_t=${Date.now()}`, {
+                        method: 'GET',
+                        redirect: 'follow'
+                    });
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    const json = await res.json();
+                    const list = Array.isArray(json) ? json : (Array.isArray(json.presets) ? json.presets : (Array.isArray(json.data) ? json.data : []));
+                    const normalizedList = list
+                        .filter(item => item && item.name)
+                        .map(item => ({
+                            id: String(item.id || item.name),
+                            name: String(item.name),
+                            data: normalizeConfig(item.data || item.config || item),
+                            rawData: item.rawData || '',
+                            excelData: Array.isArray(item.excelData) ? item.excelData : [],
+                            excelHeaders: Array.isArray(item.excelHeaders) ? item.excelHeaders : []
+                        }));
+                    setPresets(normalizedList);
+                    setCloudStatus('synced');
+                    if (showToast) {
+                        Swal.fire({
+                            title: `已同步雲端格式（共 ${normalizedList.length} 筆）`,
+                            icon: 'success',
+                            toast: true,
+                            position: 'top-end',
+                            showConfirmButton: false,
+                            timer: 1800
+                        });
+                    }
+                } catch (err) {
+                    console.error('雲端載入失敗:', err);
+                    setCloudStatus('error');
+                    if (showToast) {
+                        Swal.fire({
+                            title: '雲端同步失敗',
+                            text: '無法連線至學校試算表，請稍後再試或使用匯出/匯入功能。',
+                            icon: 'warning',
+                            toast: true,
+                            position: 'top-end',
+                            showConfirmButton: false,
+                            timer: 2800
+                        });
+                    }
+                } finally {
+                    setIsSyncing(false);
+                }
+            };
+
+            useEffect(() => {
+                fetchCloudPresets(false);
+            }, []);
+
+            // 寫入雲端試算表（使用 text/plain 避免 GAS CORS 預檢失敗）
+            const postCloudAction = async (payload) => {
+                if (!DEFAULT_CLOUD_API_URL) return false;
+                setIsSyncing(true);
+                try {
+                    const res = await fetch(DEFAULT_CLOUD_API_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                        body: JSON.stringify(payload),
+                        redirect: 'follow'
+                    });
+                    if (!res.ok) throw new Error('HTTP ' + res.status);
+                    setCloudStatus('synced');
+                    return true;
+                } catch (err) {
+                    console.error('雲端寫入失敗:', err);
+                    setCloudStatus('error');
+                    return false;
+                } finally {
+                    setIsSyncing(false);
+                }
+            };
+
+            const updateConfig = (key, value) => {
+                setConfig(prev => ({ ...prev, [key]: value }));
+            };
+
+            // 更新指定文字區塊屬性
+            const updateBlock = (blockId, field, value) => {
+                setConfig(prev => ({
+                    ...prev,
+                    blocks: (prev.blocks || []).map(b => b.id === blockId ? { ...b, [field]: value } : b)
+                }));
+            };
+
+            // 新增文字區塊
+            const handleAddBlock = () => {
+                const newId = `block_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+                const currentCount = (config.blocks || []).length;
+                const newBlock = {
+                    id: newId,
+                    text: '',
+                    size: config.mode === 'certificate' ? 22 : 16,
+                    align: config.mode === 'certificate' ? 'center' : 'left',
+                    bold: true,
+                    color: '#000000',
+                    x: 25,
+                    y: Math.min(240, 45 + currentCount * 32),
+                    w: config.orientation === 'landscape' ? 220 : 160,
+                    writingMode: 'horizontal-tb'
+                };
+                setConfig(prev => ({
+                    ...prev,
+                    blocks: [...(prev.blocks || []), newBlock]
+                }));
+                setFocusedLine(newId);
+                setSelectedBlockId(newId);
+            };
+
+            // 刪除文字區塊（至少保留 1 個）
+            const handleDeleteBlock = (blockId) => {
+                setConfig(prev => {
+                    const list = prev.blocks || [];
+                    if (list.length <= 1) return prev;
+                    return { ...prev, blocks: list.filter(b => b.id !== blockId) };
+                });
+                if (focusedLine === blockId) setFocusedLine(null);
+                if (selectedBlockId === blockId) setSelectedBlockId(null);
+            };
+
+            // 上下移動文字區塊順序
+            const handleMoveBlock = (index, direction) => {
+                setConfig(prev => {
+                    const list = [...(prev.blocks || [])];
+                    const targetIndex = index + direction;
+                    if (targetIndex < 0 || targetIndex >= list.length) return prev;
+                    const temp = list[index];
+                    list[index] = list[targetIndex];
+                    list[targetIndex] = temp;
+                    return { ...prev, blocks: list };
+                });
+            };
+
+            // 獎狀模式：上傳空白獎狀底圖進行對位
+            const handleUploadBgImage = (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    setBgImage(ev.target.result);
+                    updateConfig('bgImageUrl', '');
+                    setBgUrlInput('');
+                    Swal.fire({
+                        title: '已載入獎狀對位底圖',
+                        text: '可直接拖曳文字區塊對齊底圖位置（預設列印時不會印出底圖）',
+                        icon: 'success',
+                        toast: true,
+                        position: 'top-end',
+                        showConfirmButton: false,
+                        timer: 2800
+                    });
+                };
+                reader.readAsDataURL(file);
+                e.target.value = '';
+            };
+
+            // 獎狀模式：套用圖片網址作為對位底圖（可隨自訂格式儲存在雲端）
+            const handleApplyBgUrl = () => {
+                const raw = bgUrlInput.trim();
+                if (!raw) {
+                    setBgImage(null);
+                    updateConfig('bgImageUrl', '');
+                    setPrintBgImage(false);
+                    return;
+                }
+                const finalUrl = normalizeImageUrl(raw);
+                if (!/^https?:\/\/|^data:image\//i.test(finalUrl)) {
+                    Swal.fire({
+                        title: '網址格式不正確',
+                        text: '請輸入以 http:// 或 https:// 開頭的圖片網址或 Google 雲端連結',
+                        icon: 'warning',
+                        toast: true,
+                        position: 'top-end',
+                        showConfirmButton: false,
+                        timer: 2600
+                    });
+                    return;
+                }
+                setBgImage(null);
+                updateConfig('bgImageUrl', finalUrl);
+                setBgUrlInput(finalUrl);
+                const isConvertedDrive = finalUrl !== raw;
+                Swal.fire({
+                    title: '已套用圖片網址底圖',
+                    text: isConvertedDrive
+                        ? '已自動轉換 Google 雲端硬碟連結（請確認檔案已設為「知道連結的任何人均可檢視」）'
+                        : '儲存自訂格式時會一併記住此底圖網址',
+                    icon: 'success',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 2800
+                });
+            };
+
+            // 獎狀模式：套用常見學校獎狀範例排版
+            const handleApplyCertTemplate = (orient = config.orientation) => {
+                const isLand = orient === 'landscape';
+                const sampleBlocks = isLand ? [
+                    { id: 'cert_0', text: "校 長 獎", size: 44, align: "center", bold: true, color: "#b91c1c", x: 45, y: 36, w: 205, writingMode: "horizontal-tb" },
+                    { id: 'cert_1', text: "查 {{班級}} {{姓名}} 同學", size: 28, align: "left", bold: true, color: "#000000", x: 45, y: 78, w: 205, writingMode: "horizontal-tb" },
+                    { id: 'cert_2', text: "參加本校 115 學年度{{項目}}表現優異，榮獲{{獎項}}，特頒此狀，以資鼓勵。", size: 24, align: "left", bold: false, color: "#000000", x: 45, y: 108, w: 205, writingMode: "horizontal-tb" },
+                    { id: 'cert_3', text: "中華民國 115 年 12 月 1 日", size: 20, align: "center", bold: true, color: "#000000", x: 45, y: 162, w: 205, writingMode: "horizontal-tb" }
+                ] : [
+                    { id: 'cert_0', text: "校 長 獎", size: 42, align: "center", bold: true, color: "#b91c1c", x: 30, y: 48, w: 150, writingMode: "horizontal-tb" },
+                    { id: 'cert_1', text: "查 {{班級}} {{姓名}} 同學", size: 26, align: "left", bold: true, color: "#000000", x: 30, y: 95, w: 150, writingMode: "horizontal-tb" },
+                    { id: 'cert_2', text: "參加本校 115 學年度{{項目}}表現優異，榮獲{{獎項}}，特頒此狀，以資鼓勵。", size: 22, align: "left", bold: false, color: "#000000", x: 30, y: 128, w: 150, writingMode: "horizontal-tb" },
+                    { id: 'cert_3', text: "中華民國 115 年 12 月 1 日", size: 18, align: "center", bold: true, color: "#000000", x: 30, y: 235, w: 150, writingMode: "horizontal-tb" }
+                ];
+                setConfig(prev => ({ ...prev, mode: 'certificate', orientation: orient, blocks: sampleBlocks }));
+                Swal.fire({
+                    title: `已套用${isLand ? '橫式' : '直式'}獎狀範例排版`,
+                    text: '可直接在右側預覽頁拖曳文字微調位置',
+                    icon: 'info',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 2200
+                });
+            };
+
+            // 獎狀模式：滑鼠拖曳文字區塊即時調整 (X, Y) 座標
+            useEffect(() => {
+                if (!dragInfo) return;
+                const handleMouseMove = (e) => {
+                    const dxMm = (e.clientX - dragInfo.startClientX) / dragInfo.pxPerMm;
+                    const dyMm = (e.clientY - dragInfo.startClientY) / dragInfo.pxPerMm;
+                    const nextX = Math.max(0, Math.min(dragInfo.maxX, Math.round((dragInfo.origX + dxMm) * 2) / 2));
+                    const nextY = Math.max(0, Math.min(dragInfo.maxY, Math.round((dragInfo.origY + dyMm) * 2) / 2));
+                    setConfig(prev => ({
+                        ...prev,
+                        blocks: (prev.blocks || []).map(b =>
+                            b.id === dragInfo.blockId ? { ...b, x: nextX, y: nextY } : b
+                        )
+                    }));
+                };
+                const handleMouseUp = () => {
+                    setDragInfo(null);
+                };
+                window.addEventListener('mousemove', handleMouseMove);
+                window.addEventListener('mouseup', handleMouseUp);
+                return () => {
+                    window.removeEventListener('mousemove', handleMouseMove);
+                    window.removeEventListener('mouseup', handleMouseUp);
+                };
+            }, [dragInfo]);
+
+            // 開啟資料表編輯器
+            const openDataModal = () => {
+                if (excelData.length > 0 && excelHeaders.length > 0) {
+                    const matrix = [excelHeaders];
+                    excelData.forEach(row => {
+                        matrix.push(excelHeaders.map(h => row[h] !== undefined ? row[h] : ''));
+                    });
+                    setTempExcelData(matrix);
+                } else {
+                    setTempExcelData([['班級', '姓名', '項目', '獎項']]);
+                }
+                setIsDataModalOpen(true);
+            };
+
+            // 載入試算表範例資料
+            const handleLoadSampleData = () => {
+                const sample = config.mode === 'certificate'
+                    ? [
+                        ['班級', '姓名', '項目', '獎項'],
+                        ['五年甲班', '王小明', '語文競賽朗讀組', '第一名'],
+                        ['五年乙班', '林小美', '語文競賽朗讀組', '第二名'],
+                        ['六年甲班', '陳大華', '語文競賽作文組', '第一名']
+                    ]
+                    : [
+                        ['郵遞區號與地址', '收件人', '備註'],
+                        ['500201 彰化縣彰化市中山路二段416號', '學管科 承辦人 收', '（核銷憑證）'],
+                        ['50001 彰化市中正路2段530號', '縣網中心 技佐 收', '（公文交換）'],
+                        ['510 彰化縣員林市大同路二段200號', '教務處 註冊組 收', '（學生資料）']
+                    ];
+                setTempExcelData(sample);
+                Swal.fire({
+                    title: '已填入範例資料',
+                    text: '按下右下角「確定」即可套用到標籤／獎狀！',
+                    icon: 'info',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 2200
+                });
+            };
+
+            // 從 Google 試算表連結匯入資料（需設為「知道連結的任何人均可檢視」）
+            const handleFetchGoogleSheet = async () => {
+                const url = gsheetUrl.trim();
+                if (!url) {
+                    Swal.fire({ title: '請先貼上 Google 試算表網址', icon: 'warning', toast: true, position: 'top-end', showConfirmButton: false, timer: 2000 });
+                    return;
+                }
+                const idMatch = url.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+                if (!idMatch) {
+                    Swal.fire({ title: '網址格式不正確', text: '請貼上完整的 Google 試算表連結（含 /spreadsheets/d/...）', icon: 'error' });
+                    return;
+                }
+                const sheetId = idMatch[1];
+                const gidMatch = url.match(/[#&?]gid=([0-9]+)/);
+                let csvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv`;
+                if (gsheetName.trim()) {
+                    csvUrl += `&sheet=${encodeURIComponent(gsheetName.trim())}`;
+                } else if (gidMatch) {
+                    csvUrl += `&gid=${gidMatch[1]}`;
+                }
+
+                setIsLoadingSheet(true);
+                try {
+                    const res = await fetch(csvUrl);
+                    if (!res.ok) throw new Error('無法讀取試算表（HTTP ' + res.status + '）');
+                    const csvText = await res.text();
+                    if (csvText.trim().startsWith('<!DOCTYPE html') || csvText.trim().startsWith('<html')) {
+                        throw new Error('權限不足：請確認 Google 試算表共用權限已設為「知道連結的任何人均可檢視」。');
+                    }
+                    const matrix = parseCsvToMatrix(csvText);
+                    if (matrix.length === 0) throw new Error('試算表內容為空');
+                    const maxCols = Math.max(...matrix.map(r => r.length));
+                    const normalized = matrix.map(r => {
+                        const row = [...r];
+                        while (row.length < maxCols) row.push('');
+                        return row;
+                    });
+                    setTempExcelData(normalized);
+                    Swal.fire({
+                        title: 'Google 試算表載入成功',
+                        text: `共讀取 ${normalized.length - 1} 筆資料、${maxCols} 個欄位`,
+                        icon: 'success',
+                        toast: true,
+                        position: 'top-end',
+                        showConfirmButton: false,
+                        timer: 2500
+                    });
+                } catch (err) {
+                    Swal.fire({
+                        title: '載入失敗',
+                        text: err.message || '請確認試算表網址正確，且已開啟「知道連結的任何人均可檢視」。',
+                        icon: 'error'
+                    });
+                } finally {
+                    setIsLoadingSheet(false);
+                }
+            };
+
+            // 從本機上傳 Excel (.xlsx/.xls) 或 CSV 檔案
+            const handleUploadExcelFile = (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = (ev) => {
+                    try {
+                        let matrix = [];
+                        if (file.name.toLowerCase().endsWith('.csv')) {
+                            matrix = parseCsvToMatrix(ev.target.result);
+                        } else if (window.XLSX) {
+                            const wb = window.XLSX.read(new Uint8Array(ev.target.result), { type: 'array' });
+                            const firstSheet = wb.Sheets[wb.SheetNames[0]];
+                            matrix = window.XLSX.utils.sheet_to_json(firstSheet, { header: 1, defval: '' })
+                                .map(r => r.map(c => c === null || c === undefined ? '' : String(c)));
+                        } else {
+                            throw new Error('Excel 解析元件尚未載入完成，請稍後再試');
+                        }
+                        matrix = matrix.filter(r => r.some(c => String(c).trim() !== ''));
+                        if (matrix.length === 0) throw new Error('檔案內沒有資料');
+                        const maxCols = Math.max(...matrix.map(r => r.length));
+                        const normalized = matrix.map(r => {
+                            const row = [...r];
+                            while (row.length < maxCols) row.push('');
+                            return row;
+                        });
+                        setTempExcelData(normalized);
+                        Swal.fire({
+                            title: '檔案載入成功',
+                            text: `共讀取 ${Math.max(0, normalized.length - 1)} 筆資料`,
+                            icon: 'success',
+                            toast: true,
+                            position: 'top-end',
+                            showConfirmButton: false,
+                            timer: 2200
+                        });
+                    } catch (err) {
+                        Swal.fire({ title: '檔案讀取失敗', text: err.message, icon: 'error' });
+                    }
+                };
+                if (file.name.toLowerCase().endsWith('.csv')) {
+                    reader.readAsText(file, 'UTF-8');
+                } else {
+                    reader.readAsArrayBuffer(file);
+                }
+                e.target.value = '';
+            };
+
+            // 資料表彈窗內貼上 Excel 表格
+            const handleModalPaste = (e) => {
+                const pasteText = e.clipboardData.getData('text');
+                const isTabularData = pasteText.includes('\t') || pasteText.includes('\n');
+                if (!isTabularData && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) {
+                    return;
+                }
+                e.preventDefault();
+
+                const rows = pasteText.split(/\r?\n/).map(row => row.split('\t'));
+                if (rows.length > 0 && rows[rows.length - 1].every(cell => cell === '')) {
+                    rows.pop();
+                }
+                if (rows.length === 0) return;
+
+                const pasteRowCount = rows.length;
+                const pasteColCount = Math.max(...rows.map(r => r.length));
+                const startRow = activeCell ? activeCell.row : 0;
+                const startCol = activeCell ? activeCell.col : 0;
+
+                let newData = tempExcelData.map(r => [...r]);
+                if (newData.length === 0) newData = [['']];
+
+                const requiredCols = startCol + pasteColCount;
+                const currentCols = newData[0].length;
+                if (requiredCols > currentCols) {
+                    for (let i = 0; i < newData.length; i++) {
+                        while (newData[i].length < requiredCols) {
+                            newData[i].push(i === 0 ? `新欄位${newData[i].length + 1}` : '');
+                        }
+                    }
+                }
+
+                const requiredRows = startRow + pasteRowCount;
+                while (newData.length < requiredRows) {
+                    newData.push(Array(newData[0].length).fill(''));
+                }
+
+                for (let r = 0; r < pasteRowCount; r++) {
+                    for (let c = 0; c < rows[r].length; c++) {
+                        newData[startRow + r][startCol + c] = rows[r][c];
+                    }
+                }
+
+                setTempExcelData(newData);
+                Swal.fire({
+                    title: '表格貼上成功',
+                    text: `以游標為起點，寫入 ${pasteColCount} 欄、共 ${pasteRowCount} 列資料`,
+                    icon: 'success',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 2500
+                });
+            };
+
+            // 儲存資料表編輯器內容
+            const handleSaveModalData = () => {
+                if (tempExcelData.length < 1) {
+                    clearExcel();
+                    setIsDataModalOpen(false);
+                    return;
+                }
+
+                const rawHeaders = tempExcelData[0].map(h => String(h).trim());
+                const validColIndices = [];
+                rawHeaders.forEach((h, idx) => {
+                    if (h !== '') validColIndices.push(idx);
+                });
+
+                if (validColIndices.length === 0 || tempExcelData.length < 2) {
+                    clearExcel();
+                    setIsDataModalOpen(false);
+                    return;
+                }
+
+                const finalHeaders = validColIndices.map(idx => rawHeaders[idx]);
+                const parsedData = [];
+
+                for (let i = 1; i < tempExcelData.length; i++) {
+                    const rowObj = {};
+                    let hasData = false;
+                    validColIndices.forEach((colIdx) => {
+                        const header = rawHeaders[colIdx];
+                        const val = tempExcelData[i][colIdx] !== undefined ? tempExcelData[i][colIdx] : '';
+                        rowObj[header] = val;
+                        if (String(val).trim() !== '') hasData = true;
+                    });
+                    if (hasData) parsedData.push(rowObj);
+                }
+
+                setExcelHeaders(finalHeaders);
+                setExcelData(parsedData);
+                setRawData(parsedData.length + ' rows data');
+                setIsDataModalOpen(false);
+
+                Swal.fire({
+                    title: `成功載入 ${parsedData.length} 筆資料`,
+                    text: '💡 未命名的欄位已自動刪除',
+                    icon: 'success',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 3000
+                });
+            };
+
+            const clearExcel = () => {
+                setExcelData([]);
+                setExcelHeaders([]);
+                setRawData('');
+            };
+
+            // 一鍵將試算表欄位帶入文字區塊
+            const handleAutoMapVars = () => {
+                if (excelHeaders.length === 0) return;
+                setConfig(prev => {
+                    const existing = prev.blocks || [];
+                    const updated = excelHeaders.map((header, idx) => {
+                        if (existing[idx]) {
+                            return { ...existing[idx], text: `{{${header}}}` };
+                        }
+                        return {
+                            id: `block_${Date.now()}_${idx}`,
+                            text: `{{${header}}}`,
+                            size: prev.mode === 'certificate' ? 22 : 16,
+                            align: prev.mode === 'certificate' ? 'center' : 'left',
+                            bold: true,
+                            color: '#000000',
+                            x: 25,
+                            y: Math.min(240, 55 + idx * 35),
+                            w: prev.orientation === 'landscape' ? 220 : 160,
+                            writingMode: 'horizontal-tb'
+                        };
+                    });
+                    return { ...prev, blocks: updated };
+                });
+                Swal.fire({
+                    title: '已自動帶入套印欄位',
+                    text: '每張紙現在都會顯示對應的試算表資料！',
+                    icon: 'success',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 2200
+                });
+            };
+
+            // 插入變數至指定文字區塊
+            const handleInsertVar = (blockId, varName) => {
+                const input = inputRefs.current[blockId];
+                const block = (config.blocks || []).find(b => b.id === blockId);
+                if (!input || !block) return;
+
+                let start = input.selectionStart;
+                let end = input.selectionEnd;
+                const text = block.text || '';
+
+                const regex = /\{\{.*?\}\}/g;
+                let match;
+                while ((match = regex.exec(text)) !== null) {
+                    const matchStart = match.index;
+                    const matchEnd = match.index + match[0].length;
+                    if (start > matchStart && start < matchEnd) start = matchEnd;
+                    if (end > matchStart && end < matchEnd) end = matchEnd;
+                }
+                if (end < start) end = start;
+
+                const newText = text.slice(0, start) + `{{${varName}}}` + text.slice(end);
+                updateBlock(blockId, 'text', newText);
+                setTimeout(() => {
+                    if (inputRefs.current[blockId]) {
+                        inputRefs.current[blockId].focus();
+                        inputRefs.current[blockId].setSelectionRange(start + varName.length + 4, start + varName.length + 4);
+                    }
+                }, 0);
+            };
+
+            // 移除指定變數
+            const handleRemoveVar = (blockId, varName) => {
+                const block = (config.blocks || []).find(b => b.id === blockId);
+                if (!block) return;
+                const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const newText = (block.text || '').replace(new RegExp(`\\{\\{${escapedVar}\\}\\}`, 'g'), '');
+                updateBlock(blockId, 'text', newText);
+                setTimeout(() => {
+                    if (inputRefs.current[blockId]) inputRefs.current[blockId].focus();
+                }, 0);
+            };
+
+            // 智慧刪除變數標籤
+            const handleKeyDown = (e, blockId) => {
+                if (e.key === 'Backspace' || e.key === 'Delete') {
+                    const input = inputRefs.current[blockId];
+                    const block = (config.blocks || []).find(b => b.id === blockId);
+                    if (!input || !block) return;
+
+                    const start = input.selectionStart;
+                    const end = input.selectionEnd;
+                    const text = block.text || '';
+
+                    let targetStart = start;
+                    let targetEnd = end;
+                    if (start === end) {
+                        if (e.key === 'Backspace' && start > 0) targetStart = start - 1;
+                        else if (e.key === 'Delete' && start < text.length) targetEnd = start + 1;
+                        else return;
+                    }
+
+                    const regex = /\{\{.*?\}\}/g;
+                    let match;
+                    while ((match = regex.exec(text)) !== null) {
+                        const matchStart = match.index;
+                        const matchEnd = match.index + match[0].length;
+                        if (targetStart < matchEnd && targetEnd > matchStart) {
+                            e.preventDefault();
+                            const deleteStart = Math.min(start, matchStart);
+                            const deleteEnd = Math.max(end, matchEnd);
+                            const newText = text.slice(0, deleteStart) + text.slice(deleteEnd);
+                            updateBlock(blockId, 'text', newText);
+                            setTimeout(() => {
+                                if (inputRefs.current[blockId]) {
+                                    inputRefs.current[blockId].focus();
+                                    inputRefs.current[blockId].setSelectionRange(deleteStart, deleteStart);
+                                }
+                            }, 0);
+                            return;
+                        }
+                    }
+                }
+            };
+
+            const replaceVars = (template, rowData) => {
+                if (!template) return '';
+                if (!rowData) return template;
+                return template.replace(/\{\{(.*?)\}\}/g, (match, key) => {
+                    const k = key.trim();
+                    return rowData[k] !== undefined ? rowData[k] : match;
+                });
+            };
+
+            const renderPills = (text, isEditor = false) => {
+                if (!text && isEditor) return <span className="text-slate-500 font-normal text-sm">點擊輸入文字，或插入變數</span>;
+                if (!text) return null;
+
+                const parts = text.split(/(\{\{.*?\}\})/g);
+                return parts.map((part, i) => {
+                    if (part.startsWith('{{') && part.endsWith('}}')) {
+                        const varName = part.slice(2, -2);
+                        if (isEditor) {
+                            return (
+                                <span key={i} className="inline-flex items-center justify-center bg-emerald-500 text-white px-1.5 py-[1px] rounded text-[12px] font-bold mx-[2px] align-baseline shadow-sm border border-emerald-400 tracking-wider">
+                                    {varName}
+                                </span>
+                            );
+                        }
+                        return (
+                            <span key={i} className="inline-flex items-center justify-center bg-slate-200 text-slate-600 px-[0.3em] py-[0.1em] rounded-[0.2em] border-[2px] border-slate-400 border-dashed mx-[0.1em] align-baseline opacity-90">
+                                {varName}
+                            </span>
+                        );
+                    }
+                    return <span key={i}>{part}</span>;
+                });
+            };
+
+            // 獨立列印頁用的單行文字 HTML 轉換
+            const renderPrintLineHtml = (text, rowData) => {
+                if (!text) return '';
+                if (excelData.length > 0) {
+                    return escapeHtml(replaceVars(text, rowData));
+                }
+                const parts = text.split(/(\{\{.*?\}\})/g);
+                return parts.map(part => {
+                    if (part.startsWith('{{') && part.endsWith('}}')) {
+                        return escapeHtml(part.slice(2, -2));
+                    }
+                    return escapeHtml(part);
+                }).join('');
+            };
+
+            // 儲存自訂格式（同步至雲端試算表）
+            const handleSavePreset = async () => {
+                if (!selectedPresetId) {
+                    const { value: name } = await Swal.fire({
+                        title: '💾 儲存為新格式',
+                        input: 'text',
+                        inputPlaceholder: '例如：學管科信封、115學年度獎狀',
+                        showCancelButton: true,
+                        confirmButtonText: '儲存',
+                        cancelButtonText: '取消',
+                        confirmButtonColor: '#f97316',
+                        inputValidator: (value) => { if (!value || !value.trim()) return '名稱不能為空！'; }
+                    });
+                    if (name) {
+                        const trimmedName = name.trim();
+                        const existingIndex = presets.findIndex(p => p.name === trimmedName);
+                        if (existingIndex !== -1) {
+                            const result = await Swal.fire({
+                                title: '名稱已存在',
+                                text: `確定要覆蓋現有的「${trimmedName}」嗎？`,
+                                icon: 'warning',
+                                showCancelButton: true,
+                                confirmButtonText: '覆蓋',
+                                cancelButtonText: '取消',
+                                confirmButtonColor: '#f97316'
+                            });
+                            if (result.isConfirmed) {
+                                const updatedItem = { ...presets[existingIndex], data: normalizeConfig(config), rawData, excelData, excelHeaders };
+                                const newPresets = [...presets];
+                                newPresets[existingIndex] = updatedItem;
+                                setPresets(newPresets);
+                                setSelectedPresetId(String(updatedItem.id));
+                                const synced = await postCloudAction({ action: 'save', preset: updatedItem });
+                                Swal.fire({
+                                    title: synced ? '已覆蓋並同步雲端' : '已暫存於本機（雲端連線失敗）',
+                                    icon: synced ? 'success' : 'warning',
+                                    toast: true,
+                                    position: 'top-end',
+                                    showConfirmButton: false,
+                                    timer: 2000
+                                });
+                            }
+                        } else {
+                            const newPreset = { id: Date.now().toString(), name: trimmedName, data: normalizeConfig(config), rawData, excelData, excelHeaders };
+                            setPresets([...presets, newPreset]);
+                            setSelectedPresetId(String(newPreset.id));
+                            const synced = await postCloudAction({ action: 'save', preset: newPreset });
+                            Swal.fire({
+                                title: synced ? '已儲存並同步雲端' : '已暫存於本機（雲端連線失敗）',
+                                icon: synced ? 'success' : 'warning',
+                                toast: true,
+                                position: 'top-end',
+                                showConfirmButton: false,
+                                timer: 2000
+                            });
+                        }
+                    }
+                } else {
+                    const presetIndex = presets.findIndex(p => String(p.id) === String(selectedPresetId));
+                    if (presetIndex !== -1) {
+                        const updatedItem = { ...presets[presetIndex], data: normalizeConfig(config), rawData, excelData, excelHeaders };
+                        const newPresets = [...presets];
+                        newPresets[presetIndex] = updatedItem;
+                        setPresets(newPresets);
+                        const synced = await postCloudAction({ action: 'save', preset: updatedItem });
+                        Swal.fire({
+                            title: synced ? '已更新並同步雲端' : '已更新於本機（雲端連線失敗）',
+                            icon: synced ? 'success' : 'warning',
+                            toast: true,
+                            position: 'top-end',
+                            showConfirmButton: false,
+                            timer: 2000
+                        });
+                    }
+                }
+            };
+
+            // 重新命名已選擇的自訂格式（同步雲端）
+            const handleRenameSelectedPreset = async () => {
+                if (!selectedPresetId) return;
+                const presetIndex = presets.findIndex(p => String(p.id) === String(selectedPresetId));
+                if (presetIndex === -1) return;
+                const target = presets[presetIndex];
+
+                const { value: newName } = await Swal.fire({
+                    title: '✏️ 重新命名格式',
+                    input: 'text',
+                    inputValue: target.name,
+                    showCancelButton: true,
+                    confirmButtonText: '確認改名',
+                    cancelButtonText: '取消',
+                    confirmButtonColor: '#3b82f6',
+                    inputValidator: (value) => {
+                        if (!value || !value.trim()) return '名稱不能為空！';
+                        const trimmed = value.trim();
+                        if (trimmed !== target.name && presets.some(p => p.name === trimmed)) {
+                            return '已有相同的格式名稱，請換一個名稱！';
+                        }
+                    }
+                });
+
+                if (newName && newName.trim() !== target.name) {
+                    const updatedItem = { ...target, name: newName.trim() };
+                    const newPresets = [...presets];
+                    newPresets[presetIndex] = updatedItem;
+                    setPresets(newPresets);
+                    const synced = await postCloudAction({ action: 'save', preset: updatedItem });
+                    Swal.fire({
+                        title: synced ? '已改名並同步雲端' : '已改名（雲端同步失敗）',
+                        icon: synced ? 'success' : 'warning',
+                        toast: true,
+                        position: 'top-end',
+                        showConfirmButton: false,
+                        timer: 2000
+                    });
+                }
+            };
+
+            // 載入指定格式
+            const handleLoadPreset = (presetObj, isHardReset = false) => {
+                const nextConfig = isHardReset ? normalizeConfig(null) : normalizeConfig(presetObj.data || presetObj);
+                setConfig(prev => ({
+                    ...nextConfig,
+                    skipCount: isHardReset ? nextConfig.skipCount : prev.skipCount,
+                    printCount: isHardReset ? nextConfig.printCount : prev.printCount
+                }));
+
+                if (isHardReset) {
+                    setRawData('');
+                    setExcelData([]);
+                    setExcelHeaders([]);
+                } else if (presetObj) {
+                    setRawData(presetObj.rawData || '');
+                    setExcelData(presetObj.excelData || []);
+                    setExcelHeaders(presetObj.excelHeaders || []);
+                }
+            };
+
+            // 刪除選取的自訂格式（同步雲端）
+            const handleDeleteSelectedPreset = () => {
+                if (!selectedPresetId) return;
+                const presetToDelete = presets.find(p => String(p.id) === String(selectedPresetId));
+                if (!presetToDelete) return;
+                Swal.fire({
+                    title: `確定刪除「${presetToDelete.name}」？`,
+                    text: '此操作也會同步從學校雲端試算表移除',
+                    icon: 'warning',
+                    showCancelButton: true,
+                    confirmButtonColor: '#ef4444',
+                    confirmButtonText: '刪除',
+                    cancelButtonText: '取消'
+                }).then(async (result) => {
+                    if (result.isConfirmed) {
+                        setPresets(prev => prev.filter(p => String(p.id) !== String(selectedPresetId)));
+                        setSelectedPresetId('');
+                        const synced = await postCloudAction({ action: 'delete', id: String(presetToDelete.id), name: presetToDelete.name });
+                        Swal.fire({
+                            title: synced ? '已刪除並同步雲端' : '已從清單移除（雲端連線失敗）',
+                            icon: synced ? 'success' : 'warning',
+                            toast: true,
+                            position: 'top-end',
+                            showConfirmButton: false,
+                            timer: 2000
+                        });
+                    }
+                });
+            };
+
+            // 方案 B：匯出目前設定與所有格式為 JSON 檔
+            const handleExportJson = () => {
+                const payload = {
+                    version: 2,
+                    exportedAt: new Date().toISOString(),
+                    currentConfig: config,
+                    presets,
+                    excelHeaders,
+                    excelData
+                };
+                const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                const dateStr = new Date().toISOString().slice(0, 10);
+                a.href = url;
+                a.download = `萬用標籤獎狀備份_${dateStr}.json`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                Swal.fire({
+                    title: '設定檔已匯出',
+                    icon: 'success',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 1800
+                });
+            };
+
+            // 方案 B：匯入 JSON 備份檔
+            const handleImportJson = (e) => {
+                const file = e.target.files && e.target.files[0];
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = async (ev) => {
+                    try {
+                        const parsed = JSON.parse(ev.target.result);
+                        if (parsed.currentConfig) {
+                            setConfig(normalizeConfig(parsed.currentConfig));
+                        }
+                        if (Array.isArray(parsed.excelHeaders) && Array.isArray(parsed.excelData)) {
+                            setExcelHeaders(parsed.excelHeaders);
+                            setExcelData(parsed.excelData);
+                            setRawData(parsed.excelData.length > 0 ? `${parsed.excelData.length} rows data` : '');
+                        }
+                        if (Array.isArray(parsed.presets) && parsed.presets.length > 0) {
+                            const mergedMap = new Map(presets.map(p => [String(p.id), p]));
+                            parsed.presets.forEach(p => {
+                                if (p && p.name) {
+                                    const pid = String(p.id || Date.now() + Math.random());
+                                    mergedMap.set(pid, {
+                                        ...p,
+                                        id: pid,
+                                        data: normalizeConfig(p.data || p)
+                                    });
+                                }
+                            });
+                            const mergedList = Array.from(mergedMap.values());
+                            setPresets(mergedList);
+                            for (const item of parsed.presets) {
+                                if (item && item.name) {
+                                    await postCloudAction({ action: 'save', preset: { ...item, data: normalizeConfig(item.data || item) } });
+                                }
+                            }
+                        }
+                        Swal.fire({
+                            title: '設定檔匯入成功',
+                            icon: 'success',
+                            toast: true,
+                            position: 'top-end',
+                            showConfirmButton: false,
+                            timer: 2000
+                        });
+                    } catch (err) {
+                        Swal.fire({ title: '匯入失敗', text: '檔案格式不正確，請選擇本工具匯出的 .json 檔。', icon: 'error' });
+                    }
+                };
+                reader.readAsText(file, 'UTF-8');
+                e.target.value = '';
+            };
+
+            const renderAlignIcon = (type) => {
+                if (type === 'left') return <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="21" y1="6" x2="3" y2="6"></line><line x1="15" y1="12" x2="3" y2="12"></line><line x1="21" y1="18" x2="3" y2="18"></line></svg>;
+                if (type === 'center') return <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="21" y1="6" x2="3" y2="6"></line><line x1="19" y1="12" x2="5" y2="12"></line><line x1="21" y1="18" x2="3" y2="18"></line></svg>;
+                if (type === 'right') return <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="21" y1="6" x2="3" y2="6"></line><line x1="21" y1="12" x2="9" y2="12"></line><line x1="21" y1="18" x2="3" y2="18"></line></svg>;
+            };
+
+            // 渲染單一文字區塊卡片（支援動態排序、刪除、合併欄位與獎狀座標微調）
+            const renderLineControl = (block, index, totalBlocks) => {
+                const isFocused = focusedLine === block.id;
+                const isCertSelected = config.mode === 'certificate' && selectedBlockId === block.id;
+                const isBlurry = focusedLine !== null && !isFocused;
+                const isVerticalText = (block.writingMode || 'horizontal-tb') === 'vertical-rl';
+
+                const renderCoordInput = (label, field, maxVal) => {
+                    const curVal = Number(block[field]) || 0;
+                    const stepVal = 0.5;
+                    return (
+                        <div className="flex items-center bg-slate-900 rounded border border-slate-700 overflow-hidden h-[24px]">
+                            <span className="px-1.5 text-[10px] font-bold text-slate-400 bg-slate-800/80 h-full flex items-center">{label}</span>
+                            <button
+                                onClick={() => updateBlock(block.id, field, Math.max(0, Math.round((curVal - stepVal) * 10) / 10))}
+                                className="w-5 h-full flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-700 font-bold text-xs"
+                            >-</button>
+                            <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                max={maxVal}
+                                value={block[field] === '' ? '' : curVal}
+                                onChange={e => updateBlock(block.id, field, e.target.value === '' ? '' : Number(e.target.value))}
+                                onWheel={e => e.target.blur()}
+                                className="w-full min-w-[26px] bg-transparent text-center font-mono font-bold text-sky-300 text-[11px] outline-none"
+                            />
+                            <button
+                                onClick={() => updateBlock(block.id, field, Math.min(maxVal, Math.round((curVal + stepVal) * 10) / 10))}
+                                className="w-5 h-full flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-700 font-bold text-xs"
+                            >+</button>
+                        </div>
+                    );
+                };
+
+                return (
+                    <div
+                        key={block.id}
+                        onClick={() => { if (config.mode === 'certificate') setSelectedBlockId(block.id); }}
+                        className={`px-3 pt-3 pb-2 rounded-xl transition-all duration-300 origin-top ${
+                            isFocused
+                                ? 'bg-slate-800 border border-orange-500 shadow-[0_8px_30px_rgba(249,115,22,0.15)] scale-[1.02] z-20'
+                                : isCertSelected
+                                    ? 'bg-slate-800 border border-sky-400 shadow-[0_4px_20px_rgba(56,189,248,0.15)] z-15'
+                                    : isBlurry
+                                        ? 'bg-slate-800/50 border border-transparent opacity-50 scale-[0.98] z-10 cursor-pointer'
+                                        : 'bg-slate-800 border border-slate-700 shadow-sm z-10'
+                        }`}
+                    >
+                        <div className="flex justify-between items-center mb-2 gap-1">
+                            <div className="flex items-center gap-1 min-w-0">
+                                <label className={`text-[11px] font-bold whitespace-nowrap transition-colors ${isFocused ? 'text-orange-400' : isCertSelected ? 'text-sky-400' : 'text-slate-400'}`}>
+                                    區塊 {index + 1}
+                                </label>
+                                <div className="flex items-center gap-0.5 ml-1">
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); handleMoveBlock(index, -1); }}
+                                        disabled={index === 0}
+                                        className="p-0.5 rounded text-slate-500 hover:text-white hover:bg-slate-700 disabled:opacity-25 disabled:cursor-not-allowed transition-colors"
+                                        title="上移區塊"
+                                    >
+                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 15l7-7 7 7" /></svg>
+                                    </button>
+                                    <button
+                                        onClick={(e) => { e.stopPropagation(); handleMoveBlock(index, 1); }}
+                                        disabled={index === totalBlocks - 1}
+                                        className="p-0.5 rounded text-slate-500 hover:text-white hover:bg-slate-700 disabled:opacity-25 disabled:cursor-not-allowed transition-colors"
+                                        title="下移區塊"
+                                    >
+                                        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M19 9l-7 7-7-7" /></svg>
+                                    </button>
+                                    {totalBlocks > 1 && (
+                                        <button
+                                            onClick={(e) => { e.stopPropagation(); handleDeleteBlock(block.id); }}
+                                            className="p-0.5 rounded text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                                            title="刪除此區塊"
+                                        >
+                                            <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" /></svg>
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className="flex items-center gap-1">
+                                <div className="flex bg-slate-900 rounded border border-slate-700 overflow-hidden shadow-sm">
+                                    {['left', 'center', 'right'].map(a => (
+                                        <button key={a} onClick={() => updateBlock(block.id, 'align', a)} className={`p-1 transition-colors ${block.align === a ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-700'}`}>
+                                            {renderAlignIcon(a)}
+                                        </button>
+                                    ))}
+                                </div>
+                                <div className="flex bg-slate-900 rounded border border-slate-700 overflow-hidden shadow-sm">
+                                    <button
+                                        onClick={() => updateBlock(block.id, 'bold', !block.bold)}
+                                        className={`p-1 transition-colors font-serif font-black flex items-center justify-center ${block.bold ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white hover:bg-slate-700'}`}
+                                        title="粗體切換"
+                                    >
+                                        <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round"><path d="M6 4h8a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path><path d="M6 12h9a4 4 0 0 1 4 4 4 4 0 0 1-4 4H6z"></path></svg>
+                                    </button>
+                                </div>
+                                <label
+                                    className="relative flex items-center justify-center w-6 h-[22px] bg-slate-900 rounded border border-slate-700 cursor-pointer overflow-hidden shadow-sm hover:border-orange-400 transition-colors"
+                                    title={`文字顏色：${block.color || '#000000'}（點擊自訂顏色）`}
+                                    onClick={(e) => e.stopPropagation()}
+                                >
+                                    <span
+                                        className="w-3.5 h-3.5 rounded-sm border border-white/40"
+                                        style={{ backgroundColor: block.color || '#000000' }}
+                                    ></span>
+                                    <input
+                                        type="color"
+                                        value={block.color || '#000000'}
+                                        onChange={(e) => updateBlock(block.id, 'color', e.target.value)}
+                                        className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                                    />
+                                </label>
+                                <div className="flex items-center bg-slate-900 rounded border border-slate-700 overflow-hidden shadow-sm">
+                                    <button onClick={() => updateBlock(block.id, 'size', Math.max(8, (Number(block.size) || 16) - 1))} className="px-1.5 py-0.5 text-slate-400 hover:text-white hover:bg-slate-700 font-bold leading-none">-</button>
+                                    <span className="w-6 text-center text-[11px] font-mono text-orange-400 font-bold">{block.size}</span>
+                                    <button onClick={() => updateBlock(block.id, 'size', Math.min(96, (Number(block.size) || 16) + 1))} className="px-1.5 py-0.5 text-slate-400 hover:text-white hover:bg-slate-700 font-bold leading-none">+</button>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* 常用文字顏色快速色票（點擊編輯或選取該區塊時顯示） */}
+                        {(isFocused || isCertSelected) && (
+                            <div className="mt-1.5 flex items-center justify-between gap-1 bg-slate-900/70 border border-slate-700/80 rounded-lg px-2 py-1">
+                                <span className="text-[10px] font-bold text-slate-400 whitespace-nowrap">字色</span>
+                                <div className="flex items-center gap-1 flex-wrap">
+                                    {QUICK_COLORS.map((c) => {
+                                        const isActiveColor = (block.color || '#000000').toLowerCase() === c.value.toLowerCase();
+                                        return (
+                                            <button
+                                                key={c.value}
+                                                type="button"
+                                                onMouseDown={(e) => { e.preventDefault(); updateBlock(block.id, 'color', c.value); }}
+                                                className={`w-4 h-4 rounded-full border transition-transform hover:scale-110 ${
+                                                    isActiveColor ? 'border-white ring-2 ring-orange-400 scale-110' : 'border-slate-500/80'
+                                                }`}
+                                                style={{ backgroundColor: c.value }}
+                                                title={c.name}
+                                            />
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="relative mt-2">
+                            {isFocused ? (
+                                <textarea
+                                    autoFocus
+                                    ref={(el) => {
+                                        inputRefs.current[block.id] = el;
+                                        if (el) {
+                                            el.style.height = 'auto';
+                                            el.style.height = el.scrollHeight + 'px';
+                                        }
+                                    }}
+                                    value={block.text}
+                                    style={{
+                                        fontWeight: block.bold ? 'bold' : 'normal',
+                                        minHeight: '42px'
+                                    }}
+                                    rows="1"
+                                    className="w-full bg-[#0f172a] border border-orange-500/50 rounded-lg px-2 py-1.5 text-sm text-white outline-none focus:border-orange-500 transition-all resize-none overflow-hidden shadow-inner"
+                                    onChange={e => updateBlock(block.id, 'text', e.target.value)}
+                                    onFocus={(e) => {
+                                        setFocusedLine(block.id);
+                                        const len = e.target.value.length;
+                                        setTimeout(() => {
+                                            if (e.target) e.target.setSelectionRange(len, len);
+                                        }, 0);
+                                    }}
+                                    onBlur={() => setFocusedLine(null)}
+                                    onKeyDown={(e) => handleKeyDown(e, block.id)}
+                                />
+                            ) : (
+                                <div
+                                    tabIndex="0"
+                                    onFocus={() => setFocusedLine(block.id)}
+                                    style={{ fontWeight: block.bold ? 'bold' : 'normal', minHeight: '42px' }}
+                                    className="w-full bg-[#0f172a] border border-slate-700 rounded-lg px-2 py-1.5 text-sm text-slate-300 outline-none cursor-text hover:border-slate-500 hover:bg-slate-900 transition-all whitespace-pre-wrap break-words overflow-hidden"
+                                >
+                                    {renderPills(block.text, true)}
+                                </div>
+                            )}
+                        </div>
+
+                        {isFocused && excelHeaders.length > 0 && (
+                            <div className="mt-1 p-1.5 bg-slate-900/80 border border-slate-700 rounded-lg flex flex-col gap-1">
+                                <div className="flex justify-between items-center border-b border-slate-700 pb-1">
+                                    <span className="text-[10px] text-orange-400 font-bold px-1">插入合併欄位：</span>
+                                    <button
+                                        onMouseDown={(e) => { e.preventDefault(); updateBlock(block.id, 'text', ''); }}
+                                        className="text-[10px] text-slate-400 hover:text-white hover:bg-slate-700 px-2 py-0.5 rounded transition-colors"
+                                        title="清空區塊內容"
+                                    >
+                                        清空
+                                    </button>
+                                </div>
+                                <div className="flex flex-wrap gap-1.5 pt-0.5 px-0.5">
+                                    {excelHeaders.map(h => {
+                                        const isUsed = (block.text || '').includes(`{{${h}}}`);
+                                        return isUsed ? (
+                                            <button
+                                                key={h}
+                                                onMouseDown={(e) => { e.preventDefault(); handleRemoveVar(block.id, h); }}
+                                                className="text-[11px] bg-emerald-500 hover:bg-green-500 text-white px-2.5 py-1 rounded-md border border-emerald-600 transition-colors shadow-sm font-bold tracking-wide"
+                                                title="點擊移除"
+                                            >
+                                                {h}
+                                            </button>
+                                        ) : (
+                                            <button
+                                                key={h}
+                                                onMouseDown={(e) => { e.preventDefault(); handleInsertVar(block.id, h); }}
+                                                className="text-[11px] bg-slate-700 hover:bg-slate-600 text-slate-300 hover:text-white px-2.5 py-1 rounded-md border border-slate-600 transition-colors shadow-sm font-bold tracking-wide"
+                                                title="點擊插入"
+                                            >
+                                                {h}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* ★ 獎狀套印模式專用：獨立位置微調 (X / Y / 寬高 / 橫直書) ★ */}
+                        {config.mode === 'certificate' && (
+                            <div className="mt-2 pt-2 border-t border-slate-700/70 flex flex-col gap-1.5">
+                                <div className="grid grid-cols-2 gap-1.5">
+                                    {renderCoordInput('左X', 'x', config.orientation === 'landscape' ? 297 : 210)}
+                                    {renderCoordInput('上Y', 'y', config.orientation === 'landscape' ? 210 : 297)}
+                                </div>
+                                <div className="grid grid-cols-2 gap-1.5 items-center">
+                                    {renderCoordInput(isVerticalText ? '高H' : '寬W', 'w', 297)}
+                                    <div className="flex bg-slate-900 rounded border border-slate-700 overflow-hidden h-[24px]">
+                                        <button
+                                            onClick={() => updateBlock(block.id, 'writingMode', 'horizontal-tb')}
+                                            className={`flex-1 text-[10px] font-bold transition-colors ${!isVerticalText ? 'bg-sky-500 text-white' : 'text-slate-400 hover:text-white'}`}
+                                            title="橫式書寫"
+                                        >橫書</button>
+                                        <button
+                                            onClick={() => updateBlock(block.id, 'writingMode', 'vertical-rl')}
+                                            className={`flex-1 text-[10px] font-bold transition-colors ${isVerticalText ? 'bg-sky-500 text-white' : 'text-slate-400 hover:text-white'}`}
+                                            title="直式書寫（由右至左）"
+                                        >直書</button>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                );
+            };
+
+            const renderNumInput = (label, configKey, step = 1, min = 0, max = 999, isFloat = false) => {
+                const val = config[configKey];
+                const handleMinus = () => {
+                    let newVal = (Number(val) || 0) - step;
+                    if (isFloat) newVal = Math.round(newVal * 10) / 10;
+                    if (newVal >= min) updateConfig(configKey, newVal);
+                };
+                const handlePlus = () => {
+                    let newVal = (Number(val) || 0) + step;
+                    if (isFloat) newVal = Math.round(newVal * 10) / 10;
+                    if (newVal <= max) updateConfig(configKey, newVal);
+                };
+                return (
+                    <div className="bg-slate-800 rounded-lg flex justify-between items-stretch overflow-hidden border border-slate-700">
+                        <span className="bg-slate-800 px-2 py-2 text-[11px] font-bold flex items-center text-slate-400 whitespace-nowrap">{label}</span>
+                        <div className="flex items-center flex-1 bg-slate-900">
+                            <button onClick={handleMinus} className="w-7 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold transition-colors">-</button>
+                            <input type="number" step={step} min={min} max={max} value={val} onChange={e => updateConfig(configKey, e.target.value === '' ? '' : Number(e.target.value))} onWheel={e => e.target.blur()} className="w-full min-w-[20px] px-0 bg-transparent text-center font-bold text-white outline-none text-sm" />
+                            <button onClick={handlePlus} className="w-7 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold transition-colors">+</button>
+                        </div>
+                    </div>
+                );
+            };
+
+            const renderMargin = (label, configKey) => {
+                const val = config[configKey];
+                const handleMinus = () => updateConfig(configKey, Math.max(0, Math.round(((Number(val) || 0) - 0.1) * 10) / 10));
+                const handlePlus = () => updateConfig(configKey, Math.round(((Number(val) || 0) + 0.1) * 10) / 10);
+                return (
+                    <div key={configKey} className="flex flex-col items-center bg-slate-800/50 border border-slate-700 rounded-lg p-1">
+                        <span className="text-[10px] text-slate-400 font-bold mb-1">{label}邊界</span>
+                        <div className="flex items-center w-full bg-slate-900 rounded border border-slate-700 h-[24px]">
+                            <button onClick={handleMinus} className="w-5 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold rounded-l">-</button>
+                            <input type="number" step="0.1" min="0" value={val} onChange={e => updateConfig(configKey, e.target.value === '' ? '' : Number(e.target.value))} onWheel={e => e.target.blur()} className="w-full min-w-[15px] px-0 bg-transparent text-center font-bold text-white text-[13px] outline-none" />
+                            <button onClick={handlePlus} className="w-5 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold rounded-r">+</button>
+                        </div>
+                    </div>
+                );
+            };
+
+            // 計算每頁格數、頁數與單格尺寸（支援標籤模式與獎狀模式）
+            const isCertMode = config.mode === 'certificate';
+            const isLandscape = isCertMode && config.orientation === 'landscape';
+            const pageWidthMm = isLandscape ? 297 : 210;
+            const pageHeightMm = isLandscape ? 210 : 297;
+
+            // 獎狀預覽區縮放控制函式（範圍 30% ~ 200%）
+            const handleCertZoomIn = () => setCertZoom(prev => Math.min(2, Math.round((prev + 0.1) * 100) / 100));
+            const handleCertZoomOut = () => setCertZoom(prev => Math.max(0.3, Math.round((prev - 0.1) * 100) / 100));
+            const handleCertZoomReset = () => setCertZoom(1);
+            const handleCertZoomFit = () => {
+                const container = printAreaRef.current;
+                if (!container) return;
+                // 1mm 約等於 3.7795px (96 DPI)
+                const pagePxW = pageWidthMm * 3.7795;
+                const pagePxH = pageHeightMm * 3.7795;
+                const availW = Math.max(200, container.clientWidth - 96);
+                const availH = Math.max(200, container.clientHeight - 96);
+                const fitScale = Math.min(availW / pagePxW, availH / pagePxH);
+                const clamped = Math.max(0.3, Math.min(2, Math.round(fitScale * 20) / 20));
+                setCertZoom(clamped);
+            };
+
+            // 支援在獎狀預覽區使用 Ctrl + 滑鼠滾輪縮放
+            useEffect(() => {
+                if (!isCertMode) return;
+                const el = printAreaRef.current;
+                if (!el) return;
+                const onWheel = (e) => {
+                    if (e.ctrlKey || e.metaKey) {
+                        e.preventDefault();
+                        setCertZoom(prev => {
+                            const delta = e.deltaY < 0 ? 0.1 : -0.1;
+                            return Math.max(0.3, Math.min(2, Math.round((prev + delta) * 100) / 100));
+                        });
+                    }
+                };
+                el.addEventListener('wheel', onWheel, { passive: false });
+                return () => el.removeEventListener('wheel', onWheel);
+            }, [isCertMode]);
+
+            const safeCols = Math.max(1, Number(config.cols) || 1);
+            const safeRows = Math.max(1, Number(config.rows) || 1);
+            const safeColGap = Number(config.colGap) || 0;
+            const safeRowGap = Number(config.rowGap) || 0;
+            const safeMarginTop = Number(config.marginTop) || 0;
+            const safeMarginBottom = Number(config.marginBottom) || 0;
+            const safeMarginLeft = Number(config.marginLeft) || 0;
+            const safeMarginRight = Number(config.marginRight) || 0;
+
+            const perPage = isCertMode ? 1 : (safeCols * safeRows);
+            const actualPrintCount = excelData.length > 0 ? excelData.length : (Number(config.printCount) || 1);
+            const safeSkipCount = isCertMode ? 0 : Math.max(0, Number(config.skipCount) || 0);
+            const totalSlotsNeeded = safeSkipCount + actualPrintCount;
+            const totalPages = Math.max(1, Math.ceil(totalSlotsNeeded / perPage));
+
+            const autoWidth = Math.max(1, (210 - safeMarginLeft - safeMarginRight - (safeCols - 1) * safeColGap) / safeCols);
+            const autoHeight = Math.max(1, (297 - safeMarginTop - safeMarginBottom - (safeRows - 1) * safeRowGap) / safeRows);
+
+            const hasCustomWidth = config.customWidth !== '' && config.customWidth !== null && config.customWidth !== undefined && Number(config.customWidth) > 0;
+            const hasCustomHeight = config.customHeight !== '' && config.customHeight !== null && config.customHeight !== undefined && Number(config.customHeight) > 0;
+
+            const cellWidth = hasCustomWidth ? Number(config.customWidth) : autoWidth;
+            const cellHeight = hasCustomHeight ? Number(config.customHeight) : autoHeight;
+
+            const displayWidth = Number(cellWidth.toFixed(1));
+            const displayHeight = Number(cellHeight.toFixed(1));
+
+            const totalUsedWidth = safeMarginLeft + safeMarginRight + safeCols * cellWidth + (safeCols - 1) * safeColGap;
+            const totalUsedHeight = safeMarginTop + safeMarginBottom + safeRows * cellHeight + (safeRows - 1) * safeRowGap;
+            const isOverflowX = hasCustomWidth && totalUsedWidth > 210.05;
+            const isOverflowY = hasCustomHeight && totalUsedHeight > 297.05;
+            const hasAnyMergeVar = (config.blocks || []).some(b => /\{\{.*?\}\}/.test(b.text || ''));
+
+            // 單格尺寸微調輸入元件
+            const renderCellSizeInput = (label, configKey, autoVal, isCustom) => {
+                const shownVal = isCustom ? config[configKey] : Number(autoVal.toFixed(1));
+                const handleMinus = () => {
+                    const base = isCustom ? Number(config[configKey]) : Number(autoVal.toFixed(1));
+                    const next = Math.max(5, Math.round((base - 0.1) * 10) / 10);
+                    updateConfig(configKey, next);
+                };
+                const handlePlus = () => {
+                    const base = isCustom ? Number(config[configKey]) : Number(autoVal.toFixed(1));
+                    const next = Math.min(297, Math.round((base + 0.1) * 10) / 10);
+                    updateConfig(configKey, next);
+                };
+                return (
+                    <div className={`bg-slate-800 rounded-lg flex justify-between items-stretch overflow-hidden border transition-colors ${isCustom ? 'border-orange-500/80' : 'border-slate-700'}`}>
+                        <span className={`px-2 py-2 text-[11px] font-bold flex items-center whitespace-nowrap ${isCustom ? 'text-orange-400' : 'text-slate-400'}`}>{label}</span>
+                        <div className="flex items-center flex-1 bg-slate-900">
+                            <button onClick={handleMinus} className="w-7 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold transition-colors">-</button>
+                            <input
+                                type="number"
+                                step="0.1"
+                                min="5"
+                                max="297"
+                                value={shownVal}
+                                onChange={e => updateConfig(configKey, e.target.value === '' ? '' : Number(e.target.value))}
+                                onWheel={e => e.target.blur()}
+                                className={`w-full min-w-[20px] px-0 bg-transparent text-center font-bold outline-none text-sm ${isCustom ? 'text-orange-400' : 'text-slate-300'}`}
+                            />
+                            <button onClick={handlePlus} className="w-7 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold transition-colors">+</button>
+                        </div>
+                    </div>
+                );
+            };
+
+            const pages = [];
+            let currentSlot = 0;
+            let dataIndex = 0;
+
+            for (let p = 0; p < totalPages; p++) {
+                const slots = [];
+                for (let s = 0; s < perPage; s++) {
+                    if (currentSlot < safeSkipCount) {
+                        slots.push({ type: 'empty', id: currentSlot });
+                    } else if (currentSlot < safeSkipCount + actualPrintCount) {
+                        slots.push({ type: 'filled', id: currentSlot, dIndex: dataIndex });
+                        dataIndex++;
+                    } else {
+                        slots.push({ type: 'empty', id: currentSlot });
+                    }
+                    currentSlot++;
+                }
+                pages.push(slots);
+            }
+
+            // ★ 支援 Google 協作平台 iframe 沙盒環境的列印功能（支援標籤與獎狀雙模式）
+            const handlePrint = () => {
+                let isInIframe = false;
+                try {
+                    isInIframe = window.self !== window.top;
+                } catch (e) {
+                    isInIframe = true;
+                }
+
+                // 若為本機直接開啟（非內嵌），直接使用原生列印
+                if (!isInIframe) {
+                    window.print();
+                    return;
+                }
+
+                const pageOrientationCss = isLandscape ? 'landscape' : 'portrait';
+                let pagesHtml = '';
+                let modeSpecificCss = '';
+
+                if (isCertMode) {
+                    const bgHtml = (activeBgImage && printBgImage)
+                        ? `<img src="${escapeHtml(activeBgImage)}" class="cert-bg" alt="" />`
+                        : '';
+                    pagesHtml = pages.map((pageSlots) => {
+                        const slot = pageSlots[0];
+                        const rowData = (excelData.length > 0 && slot && slot.type === 'filled') ? excelData[slot.dIndex] : null;
+                        const blocksHtml = (config.blocks || []).map((block) => {
+                            if ((block.text || '').trim() === '') return '';
+                            const isVert = (block.writingMode || 'horizontal-tb') === 'vertical-rl';
+                            const dimStyle = isVert
+                                ? `height:${Number(block.w) || 160}mm;width:auto;`
+                                : `width:${Number(block.w) || 160}mm;`;
+                            return `<div class="cert-block ticket-text" style="left:${Number(block.x) || 0}mm;top:${Number(block.y) || 0}mm;${dimStyle}font-size:${block.size}px;text-align:${block.align};font-weight:${block.bold ? 'bold' : 'normal'};color:${block.color || '#000000'};writing-mode:${block.writingMode || 'horizontal-tb'};">${renderPrintLineHtml(block.text, rowData)}</div>`;
+                        }).join('');
+                        return `<div class="print-page cert-page">${bgHtml}${blocksHtml}</div>`;
+                    }).join('');
+
+                    modeSpecificCss = `
+                        .print-page.cert-page {
+                            width: ${pageWidthMm}mm;
+                            height: ${pageHeightMm}mm;
+                            background: white;
+                            position: relative;
+                            box-shadow: 0 6px 24px rgba(0,0,0,0.12);
+                            overflow: hidden;
+                        }
+                        .cert-bg {
+                            position: absolute;
+                            inset: 0;
+                            width: 100%;
+                            height: 100%;
+                            object-fit: fill;
+                            pointer-events: none;
+                        }
+                        .cert-block {
+                            position: absolute;
+                            line-height: 1.35;
+                        }
+                    `;
+                } else {
+                    const gridColsCss = hasCustomWidth ? `repeat(${safeCols}, ${cellWidth}mm)` : `repeat(${safeCols}, minmax(0, 1fr))`;
+                    const gridRowsCss = hasCustomHeight ? `repeat(${safeRows}, ${cellHeight}mm)` : `repeat(${safeRows}, minmax(0, 1fr))`;
+
+                    pagesHtml = pages.map((pageSlots) => {
+                        const slotsHtml = pageSlots.map((slot) => {
+                            const rowData = (excelData.length > 0 && slot.type === 'filled') ? excelData[slot.dIndex] : null;
+                            let innerHtml = '';
+                            if (slot.type === 'filled') {
+                                (config.blocks || []).forEach((block) => {
+                                    if ((block.text || '').trim() !== '') {
+                                        innerHtml += `<div class="ticket-text" style="font-size:${block.size}px;text-align:${block.align};font-weight:${block.bold ? 'bold' : 'normal'};color:${block.color || '#000000'};">${renderPrintLineHtml(block.text, rowData)}</div>`;
+                                    }
+                                });
+                            }
+                            return `<div class="ticket">${innerHtml}</div>`;
+                        }).join('');
+
+                        return `<div class="print-page">${slotsHtml}</div>`;
+                    }).join('');
+
+                    modeSpecificCss = `
+                        .print-page {
+                            width: 210mm;
+                            height: 297mm;
+                            background: white;
+                            padding: ${safeMarginTop}mm ${safeMarginRight}mm ${safeMarginBottom}mm ${safeMarginLeft}mm;
+                            display: grid;
+                            grid-template-columns: ${gridColsCss};
+                            grid-template-rows: ${gridRowsCss};
+                            column-gap: ${safeColGap}mm;
+                            row-gap: ${safeRowGap}mm;
+                            box-shadow: 0 6px 24px rgba(0,0,0,0.12);
+                            overflow: hidden;
+                        }
+                        .ticket {
+                            width: 100%;
+                            height: 100%;
+                            display: flex;
+                            flex-direction: column;
+                            justify-content: center;
+                            gap: 6px;
+                            overflow: hidden;
+                            padding: 0mm 5mm;
+                            border: 1px dashed #cbd5e1;
+                        }
+                    `;
+                }
+
+                const printDocumentHtml = `<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>${isCertMode ? '獎狀套印' : '萬用標籤列印'} - 共${totalPages}頁</title>
+    <style>
+        @page { size: A4 ${pageOrientationCss}; margin: 0; }
+        * { box-sizing: border-box; }
+        body { margin: 0; padding: 0; background: #f1f5f9; font-family: '微軟正黑體', sans-serif; }
+        .toolbar {
+            position: sticky; top: 0; z-index: 100;
+            background: #1e293b; color: white; padding: 10px 20px;
+            display: flex; justify-content: center; align-items: center; gap: 12px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+        }
+        .toolbar button {
+            background: #f97316; color: white; border: none; padding: 8px 18px;
+            border-radius: 8px; font-weight: bold; font-size: 14px; cursor: pointer;
+        }
+        .toolbar button:hover { background: #ea580c; }
+        .toolbar span { font-size: 13px; color: #cbd5e1; }
+        .pages-wrapper { display: flex; flex-direction: column; align-items: center; gap: 20px; padding: 20px 0; }
+        ${modeSpecificCss}
+        .ticket-text {
+            font-family: 'DFKai-SB', 'BiauKai', '標楷體', serif;
+            line-height: 1.25;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+        @media print {
+            body { background: white; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .toolbar { display: none !important; }
+            .pages-wrapper { display: block; padding: 0; gap: 0; }
+            .print-page { box-shadow: none !important; margin: 0 !important; page-break-after: always; break-after: page; }
+            .print-page:last-child { page-break-after: auto; break-after: auto; }
+            .ticket { border: none !important; }
+        }
+    </style>
+</head>
+<body>
+    <div class="toolbar">
+        <span>列印預覽（共 ${totalPages} 頁｜A4 ${isLandscape ? '橫式' : '直式'}）— 列印時請將邊界設為「無」、縮放設為「100%」</span>
+        <button onclick="window.print()">立即列印</button>
+    </div>
+    <div class="pages-wrapper">
+        ${pagesHtml}
+    </div>
+    <script>
+        window.onload = function() {
+            setTimeout(function() { window.print(); }, 350);
+        };
+    <\/script>
+</body>
+</html>`;
+
+                const blob = new Blob([printDocumentHtml], { type: 'text/html;charset=utf-8' });
+                const blobUrl = URL.createObjectURL(blob);
+                const printWin = window.open(blobUrl, '_blank');
+
+                if (!printWin) {
+                    Swal.fire({
+                        title: '請開啟獨立列印視窗',
+                        html: `瀏覽器阻擋了自動彈出視窗，請點擊下方按鈕開啟列印頁：<br/><br/><a href="${blobUrl}" target="_blank" style="display:inline-block;background:#f97316;color:white;padding:10px 22px;border-radius:8px;font-weight:bold;text-decoration:none;">開啟列印頁面（共 ${totalPages} 頁）</a>`,
+                        icon: 'info',
+                        showConfirmButton: false,
+                        showCloseButton: true
+                    });
+                } else {
+                    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+                }
+            };
+
+            return (
+                <div className="w-full h-full flex flex-col md:flex-row relative">
+                    {/* 動態套用原生列印紙張方向（支援 A4 直式 / 橫式） */}
+                    <style>{`@media print { @page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: 0; } }`}</style>
+
+                    {/* 左側控制面板 */}
+                    <div className="no-print w-full md:w-[360px] bg-[#1e293b] text-white flex flex-col h-full shadow-[5px_0_25px_rgba(0,0,0,0.2)] z-10 overflow-y-auto custom-scrollbar border-r border-slate-900">
+
+                        <div className="p-3 border-b border-slate-700 sticky top-0 bg-[#1e293b] z-20 flex justify-between items-center">
+                            <h2 className="text-lg font-black text-orange-400 flex items-center gap-2 tracking-wide">
+                                <svg className="w-5 h-5 text-orange-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z" /></svg>
+                                萬用標籤小幫手 - 李清展老師
+                            </h2>
+                            <button
+                                onClick={() => { setConfig(normalizeConfig(null)); setSelectedPresetId(''); clearExcel(); setBgImage(null); }}
+                                className="text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 p-1.5 rounded transition-colors"
+                                title="清除暫存並強制恢復預設"
+                            >
+                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
+                            </button>
+                        </div>
+
+                        <div className="p-5 flex flex-col gap-5 flex-1">
+
+                            {/* ★ 自訂格式、雲端同步與模式切換區塊 ★ */}
+                            <div className="flex flex-col gap-2">
+                                <div className="flex gap-1 items-stretch h-[32px]">
+                                    <div className="flex-1 relative h-full">
+                                        <div className="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none text-orange-500">
+                                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M4 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM14 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-4zM14 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z"></path>
+                                            </svg>
+                                        </div>
+                                        <select
+                                            className="w-full h-full bg-slate-800 border border-slate-700 rounded-md pl-8 pr-2 text-[13px] text-white outline-none cursor-pointer focus:border-orange-500 transition-colors shadow-sm"
+                                            value={selectedPresetId}
+                                            onChange={(e) => {
+                                                const id = e.target.value;
+                                                setSelectedPresetId(id);
+                                                if (id) {
+                                                    const p = presets.find(preset => String(preset.id) === String(id));
+                                                    if (p) handleLoadPreset(p, false);
+                                                } else {
+                                                    handleLoadPreset(null, true);
+                                                }
+                                            }}
+                                        >
+                                            <option value="" className="bg-slate-800 text-white">-- 預設版面 --</option>
+                                            {presets.map(p => (<option key={p.id} value={p.id} className="bg-slate-800 text-white">{p.name}</option>))}
+                                        </select>
+                                    </div>
+
+                                    {/* 儲存按鈕 */}
+                                    <button
+                                        onClick={handleSavePreset}
+                                        className="w-8 flex items-center justify-center rounded text-orange-400 hover:text-white hover:bg-orange-500 transition-colors"
+                                        title={selectedPresetId ? "儲存變更" : "儲存為新格式"}
+                                    >
+                                        <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
+                                    </button>
+
+                                    {/* 重新命名按鈕 */}
+                                    <button
+                                        onClick={handleRenameSelectedPreset}
+                                        disabled={!selectedPresetId}
+                                        className="w-8 flex items-center justify-center rounded text-blue-400 hover:text-white hover:bg-blue-500 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+                                        title="重新命名格式"
+                                    >
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+                                    </button>
+
+                                    {/* 刪除按鈕 */}
+                                    <button
+                                        onClick={handleDeleteSelectedPreset}
+                                        disabled={!selectedPresetId}
+                                        className="w-8 flex items-center justify-center rounded text-slate-500 hover:text-white hover:bg-red-500 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+                                        title="刪除格式"
+                                    >
+                                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                    </button>
+                                </div>
+
+                                {/* 雲端同步狀態 + JSON 匯出/匯入 */}
+                                <div className="flex items-center gap-1.5">
+                                    <button
+                                        onClick={() => fetchCloudPresets(true)}
+                                        disabled={isSyncing}
+                                        className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md border text-[11px] font-bold transition-colors ${
+                                            cloudStatus === 'synced'
+                                                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/20'
+                                                : cloudStatus === 'error'
+                                                    ? 'bg-red-500/10 border-red-500/40 text-red-400 hover:bg-red-500/20'
+                                                    : 'bg-slate-800 border-slate-700 text-slate-300'
+                                        }`}
+                                        title="點擊重新從學校雲端試算表讀取最新格式"
+                                    >
+                                        <span className={`w-2 h-2 rounded-full ${cloudStatus === 'synced' ? 'bg-emerald-400' : cloudStatus === 'error' ? 'bg-red-400' : 'bg-amber-400 animate-pulse'}`}></span>
+                                        {isSyncing ? '同步中...' : cloudStatus === 'synced' ? '雲端已同步' : '點擊重連雲端'}
+                                    </button>
+                                    <button
+                                        onClick={handleExportJson}
+                                        className="py-1.5 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-300 hover:text-white flex items-center gap-1 transition-colors"
+                                        title="將目前設定與格式備份下載為 .json 檔"
+                                    >
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                                        匯出
+                                    </button>
+                                    <button
+                                        onClick={() => importFileInputRef.current && importFileInputRef.current.click()}
+                                        className="py-1.5 px-2.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-300 hover:text-white flex items-center gap-1 transition-colors"
+                                        title="從本機 .json 備份檔載入設定"
+                                    >
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
+                                        匯入
+                                    </button>
+                                    <input
+                                        ref={importFileInputRef}
+                                        type="file"
+                                        accept=".json,application/json"
+                                        className="hidden"
+                                        onChange={handleImportJson}
+                                    />
+                                </div>
+
+                                {/* ★ 模式切換：標籤列印 vs 獎狀套印 ★ */}
+                                <div className="grid grid-cols-2 gap-1 bg-slate-900 p-1 rounded-lg border border-slate-700 mt-1">
+                                    <button
+                                        onClick={() => updateConfig('mode', 'label')}
+                                        className={`py-1.5 px-2 rounded-md text-xs font-black flex items-center justify-center gap-1.5 transition-all ${
+                                            !isCertMode
+                                                ? 'bg-orange-500 text-white shadow-sm'
+                                                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                                        }`}
+                                    >
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z" /></svg>
+                                        標籤列印
+                                    </button>
+                                    <button
+                                        onClick={() => updateConfig('mode', 'certificate')}
+                                        className={`py-1.5 px-2 rounded-md text-xs font-black flex items-center justify-center gap-1.5 transition-all ${
+                                            isCertMode
+                                                ? 'bg-sky-500 text-white shadow-sm'
+                                                : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                                        }`}
+                                    >
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z" /></svg>
+                                        獎狀套印
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* ★ 獎狀套印專用面板：紙張方向與空白獎狀底圖對位 ★ */}
+                            {isCertMode && (
+                                <div className="bg-slate-800/80 border border-sky-500/40 rounded-xl p-3 flex flex-col gap-2.5">
+                                    <div className="flex justify-between items-center">
+                                        <span className="text-xs font-black text-sky-400 flex items-center gap-1.5">
+                                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
+                                            獎狀版面與對位底圖
+                                        </span>
+                                        <button
+                                            onClick={() => handleApplyCertTemplate(config.orientation)}
+                                            className="text-[10px] font-bold text-sky-300 hover:text-white bg-sky-500/20 hover:bg-sky-500 px-2 py-0.5 rounded border border-sky-500/40 transition-colors"
+                                            title="套用常見獎狀文字區塊範例"
+                                        >
+                                            範例排版
+                                        </button>
+                                    </div>
+
+                                    {/* A4 直式 / 橫式切換 */}
+                                    <div className="grid grid-cols-2 gap-1.5">
+                                        <button
+                                            onClick={() => updateConfig('orientation', 'portrait')}
+                                            className={`py-1.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                                                !isLandscape
+                                                    ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                                                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                                            }`}
+                                        >
+                                            A4 直式 (210×297)
+                                        </button>
+                                        <button
+                                            onClick={() => updateConfig('orientation', 'landscape')}
+                                            className={`py-1.5 rounded-lg text-[11px] font-bold border transition-colors ${
+                                                isLandscape
+                                                    ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                                                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                                            }`}
+                                        >
+                                            A4 橫式 (297×210)
+                                        </button>
+                                    </div>
+
+                                    {/* 上傳空白獎狀底圖對位 */}
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            onClick={() => bgFileInputRef.current && bgFileInputRef.current.click()}
+                                            className="flex-1 py-1.5 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-200 flex items-center justify-center gap-1.5 transition-colors"
+                                            title="上傳掃描或拍照的空白獎狀圖檔，協助精準對位"
+                                        >
+                                            <svg className="w-3.5 h-3.5 text-sky-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
+                                            {activeBgImage ? '更換本機底圖' : '上傳空白獎狀底圖'}
+                                        </button>
+                                        {activeBgImage && (
+                                            <button
+                                                onClick={() => { setBgImage(null); updateConfig('bgImageUrl', ''); setBgUrlInput(''); setPrintBgImage(false); }}
+                                                className="p-1.5 rounded-lg bg-slate-900 hover:bg-red-500/20 border border-slate-700 text-slate-400 hover:text-red-400 transition-colors"
+                                                title="移除底圖"
+                                            >
+                                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" /></svg>
+                                            </button>
+                                        )}
+                                        <input
+                                            ref={bgFileInputRef}
+                                            type="file"
+                                            accept="image/*"
+                                            className="hidden"
+                                            onChange={handleUploadBgImage}
+                                        />
+                                    </div>
+
+                                    {/* 貼上圖片網址作為獎狀底圖（支援 Google 雲端分享連結） */}
+                                    <div className="flex items-center gap-1.5">
+                                        <input
+                                            type="url"
+                                            value={bgUrlInput}
+                                            onChange={(e) => setBgUrlInput(e.target.value)}
+                                            onKeyDown={(e) => { if (e.key === 'Enter') handleApplyBgUrl(); }}
+                                            placeholder="或貼上圖片網址 / Google 雲端連結"
+                                            className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-white placeholder-slate-500 outline-none focus:border-sky-400"
+                                        />
+                                        <button
+                                            onClick={handleApplyBgUrl}
+                                            className="py-1.5 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold whitespace-nowrap transition-colors"
+                                            title="套用圖片網址作為獎狀底圖（儲存格式時會一併記錄）"
+                                        >
+                                            套用
+                                        </button>
+                                    </div>
+
+                                    {activeBgImage && (
+                                        <div className="flex flex-col gap-1.5 pt-1 border-t border-slate-700/70">
+                                            <div className="flex items-center justify-between text-[10px] text-slate-400">
+                                                <span>底圖透明度：{Math.round(bgOpacity * 100)}%</span>
+                                                <label className="flex items-center gap-1 cursor-pointer text-slate-300">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={printBgImage}
+                                                        onChange={(e) => setPrintBgImage(e.target.checked)}
+                                                        className="accent-sky-500"
+                                                    />
+                                                    列印時印出底圖
+                                                </label>
+                                            </div>
+                                            <input
+                                                type="range"
+                                                min="0.1"
+                                                max="1"
+                                                step="0.05"
+                                                value={bgOpacity}
+                                                onChange={(e) => setBgOpacity(Number(e.target.value))}
+                                                className="w-full accent-sky-400 h-1.5 bg-slate-900 rounded-lg cursor-pointer"
+                                            />
+                                        </div>
+                                    )}
+
+                                    <div className="text-[10px] text-slate-400 leading-snug">
+                                        💡 可在右側第 1 頁直接<span className="text-sky-300 font-bold">滑鼠拖曳文字區塊</span>，或於下方輸入 <span className="text-sky-300 font-bold">左X / 上Y (mm)</span> 精細微調。
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* 標籤／獎狀文字區塊列表 */}
+                            <div className="flex flex-col gap-3">
+                                <div className="flex justify-between items-center border-b border-slate-700 pb-2">
+                                    <h3 className="text-sm font-black text-slate-100 tracking-widest flex items-center gap-1.5">
+                                        <svg className="w-4 h-4 text-orange-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                                        </svg>
+                                        {isCertMode ? '獎狀文字區塊' : '標籤內容'}
+                                    </h3>
+                                    <div className="flex items-center gap-1.5">
+                                        {excelData.length > 0 ? (
+                                            <div className="flex items-stretch bg-slate-800 border border-slate-700 rounded-md overflow-hidden shadow-sm">
+                                                <button
+                                                    onClick={openDataModal}
+                                                    className="flex items-center gap-1 text-[11px] font-bold text-emerald-400 hover:text-white hover:bg-emerald-600 px-2.5 py-1 transition-colors"
+                                                    title="點擊編輯試算表套印資料"
+                                                >
+                                                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                                                    </svg>
+                                                    套印名單({excelData.length})
+                                                </button>
+                                                <button
+                                                    onClick={clearExcel}
+                                                    className="flex items-center justify-center px-1.5 text-slate-500 hover:text-white hover:bg-red-500 border-l border-slate-700 transition-colors"
+                                                    title="清除套印資料"
+                                                >
+                                                    <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12"></path></svg>
+                                                </button>
+                                            </div>
+                                        ) : (
+                                            <button onClick={openDataModal} className="text-[11px] font-bold bg-slate-800 text-orange-400 hover:bg-orange-500 hover:text-white px-2.5 py-1 rounded-md transition-colors flex items-center gap-1 shadow-sm border border-slate-700 hover:border-orange-500">
+                                                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <rect x="3" y="3" width="18" height="18" rx="2" strokeWidth="2" />
+                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M3 9h18M9 21V9m6 12V9" />
+                                                </svg>
+                                                試算表套印
+                                            </button>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {excelData.length > 0 && !hasAnyMergeVar && (
+                                    <div className="bg-emerald-500/10 border border-emerald-500/40 rounded-lg p-2.5 flex flex-col gap-1.5">
+                                        <span className="text-[11px] text-emerald-300 font-bold">
+                                            已載入 {excelData.length} 筆試算表資料，但尚未插入套印欄位：
+                                        </span>
+                                        <button
+                                            onClick={handleAutoMapVars}
+                                            className="w-full py-1.5 px-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors shadow-sm"
+                                        >
+                                            ✨ 一鍵帶入試算表欄位
+                                        </button>
+                                    </div>
+                                )}
+
+                                {(config.blocks || []).map((block, index) =>
+                                    renderLineControl(block, index, (config.blocks || []).length)
+                                )}
+
+                                <button
+                                    onClick={handleAddBlock}
+                                    className="w-full py-2 rounded-xl border border-dashed border-slate-600 hover:border-orange-400 bg-slate-800/40 hover:bg-slate-800 text-slate-400 hover:text-orange-400 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                                >
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M12 4v16m8-8H4" /></svg>
+                                    新增文字區塊
+                                </button>
+                            </div>
+
+                            {/* 列印範圍與數量 */}
+                            <div className="flex flex-col gap-2 mt-1">
+                                <div className="flex justify-between items-end border-b border-slate-700 pb-2">
+                                    <h3 className="text-xs font-black text-slate-100 uppercase tracking-widest flex items-center gap-1.5">
+                                        <svg className="w-4 h-4 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                                        </svg>
+                                        列印範圍與數量
+                                    </h3>
+                                </div>
+
+                                <div className={`grid ${isCertMode ? 'grid-cols-1' : 'grid-cols-2'} gap-3`}>
+                                    {!isCertMode && (
+                                        <div className="bg-slate-800 rounded-lg flex flex-col overflow-hidden border border-slate-700 p-2 items-center">
+                                            <span className="text-[11px] font-bold text-slate-400 mb-1 flex justify-center items-center h-[20px] w-full">
+                                                跳過已用格數
+                                            </span>
+                                            <div className="flex items-center w-full bg-slate-900 rounded border border-slate-700 h-[28px]">
+                                                <button onClick={() => updateConfig('skipCount', Math.max(0, (Number(config.skipCount) || 0) - 1))} className="w-8 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold rounded-l transition-colors">-</button>
+                                                <input type="number" min="0" value={config.skipCount} onChange={e => updateConfig('skipCount', e.target.value === '' ? '' : Number(e.target.value))} onWheel={e => e.target.blur()} className="w-full px-1 bg-transparent text-center font-bold text-white outline-none text-sm" />
+                                                <button onClick={() => updateConfig('skipCount', (Number(config.skipCount) || 0) + 1)} className="w-8 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold rounded-r transition-colors">+</button>
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <div className="bg-slate-800 rounded-lg flex flex-col overflow-hidden border border-slate-700 p-2 items-center">
+                                        <div className="flex justify-center items-center gap-1 w-full mb-1 h-[20px]">
+                                            <span className="text-[11px] font-bold text-slate-400">{isCertMode ? '列印獎狀份數' : '列印標籤數'}</span>
+                                            {!isCertMode && (
+                                                <button
+                                                    onClick={() => updateConfig('printCount', Math.max(1, perPage - (Number(config.skipCount) || 0)))}
+                                                    disabled={excelData.length > 0}
+                                                    title="自動補滿本頁"
+                                                    className={`flex items-center justify-center rounded transition-colors p-0.5 ${
+                                                        excelData.length > 0
+                                                            ? 'text-slate-600 opacity-40 cursor-not-allowed'
+                                                            : 'text-slate-400 hover:text-emerald-400 hover:bg-slate-700'
+                                                    }`}
+                                                >
+                                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                                                    </svg>
+                                                </button>
+                                            )}
+                                        </div>
+
+                                        {excelData.length > 0 ? (
+                                            <div className="w-full bg-slate-900 border border-emerald-700/50 rounded text-center font-bold text-emerald-400 py-1 text-sm h-[28px] flex items-center justify-center shadow-[0_0_8px_rgba(16,185,129,0.15)] cursor-default">
+                                                依資料 ({excelData.length} 筆)
+                                            </div>
+                                        ) : (
+                                            <div className="flex items-center w-full bg-slate-900 rounded border border-slate-700 h-[28px]">
+                                                <button onClick={() => updateConfig('printCount', Math.max(1, (Number(config.printCount) || 0) - 1))} className="w-8 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold rounded-l transition-colors">-</button>
+                                                <input type="number" min="1" value={config.printCount} onChange={e => updateConfig('printCount', e.target.value === '' ? '' : Number(e.target.value))} onWheel={e => e.target.blur()} className="w-full px-1 bg-transparent text-center font-bold text-orange-400 outline-none text-sm" />
+                                                <button onClick={() => updateConfig('printCount', (Number(config.printCount) || 0) + 1)} className="w-8 flex justify-center items-center text-slate-500 hover:text-white hover:bg-slate-700 h-full font-bold rounded-r transition-colors">+</button>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* ★ 可收合的排版與邊界折疊面板 (僅標籤模式顯示) ★ */}
+                            {!isCertMode && (
+                                <div className="flex flex-col mt-1">
+                                    <button
+                                        onClick={() => setIsLayoutExpanded(!isLayoutExpanded)}
+                                        className="flex justify-between items-center w-full border-b border-slate-700 pb-2 group cursor-pointer"
+                                        title="點擊展開/收合排版設定"
+                                    >
+                                        <h3 className="text-xs font-black text-slate-100 tracking-widest group-hover:text-orange-400 transition-colors flex items-center gap-1.5">
+                                            <svg className="w-4 h-4 text-slate-500 group-hover:text-orange-400 transition-colors" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M4 5a1 1 0 011-1h14a1 1 0 011 1v14a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM4 11h16M10 11v10" />
+                                            </svg>
+                                            排版與邊界 (mm)
+                                        </h3>
+                                        <svg
+                                            className={`w-4 h-4 text-slate-500 group-hover:text-orange-400 transition-transform duration-300 ${isLayoutExpanded ? 'rotate-180' : ''}`}
+                                            fill="none" stroke="currentColor" viewBox="0 0 24 24"
+                                        >
+                                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M19 9l-7 7-7-7" />
+                                        </svg>
+                                    </button>
+
+                                    <div className={`grid transition-all duration-300 ease-in-out ${isLayoutExpanded ? 'grid-rows-[1fr] opacity-100 mt-3' : 'grid-rows-[0fr] opacity-0 mt-0'}`}>
+                                        <div className="overflow-hidden flex flex-col gap-3">
+                                            <div className="grid grid-cols-2 gap-3">
+                                                {renderNumInput('欄數', 'cols', 1, 1, 10)}
+                                                {renderNumInput('列數', 'rows', 1, 1, 20)}
+                                            </div>
+                                            <div className="grid grid-cols-2 gap-3">
+                                                {renderNumInput('左右間距', 'colGap', 0.1, 0, 999, true)}
+                                                {renderNumInput('上下間距', 'rowGap', 0.1, 0, 999, true)}
+                                            </div>
+                                            <div className="grid grid-cols-4 gap-2 mt-1">
+                                                {renderMargin('上', 'marginTop')}
+                                                {renderMargin('下', 'marginBottom')}
+                                                {renderMargin('左', 'marginLeft')}
+                                                {renderMargin('右', 'marginRight')}
+                                            </div>
+
+                                            {/* 欄位大小微調區塊 */}
+                                            <div className="pt-2 border-t border-slate-700/80 flex flex-col gap-2">
+                                                <div className="flex justify-between items-center">
+                                                    <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
+                                                        欄位大小微調 (mm)
+                                                        {(hasCustomWidth || hasCustomHeight) && (
+                                                            <span className="text-[9px] bg-orange-500/20 text-orange-400 border border-orange-500/40 px-1.5 py-0.5 rounded">微調中</span>
+                                                        )}
+                                                    </span>
+                                                    {(hasCustomWidth || hasCustomHeight) && (
+                                                        <button
+                                                            onClick={() => setConfig(prev => ({ ...prev, customWidth: '', customHeight: '' }))}
+                                                            className="text-[10px] font-bold text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 px-2 py-0.5 rounded border border-slate-700 transition-colors"
+                                                        >
+                                                            恢復自動
+                                                        </button>
+                                                    )}
+                                                </div>
+                                                <div className="grid grid-cols-2 gap-3">
+                                                    {renderCellSizeInput('單格寬', 'customWidth', autoWidth, hasCustomWidth)}
+                                                    {renderCellSizeInput('單格高', 'customHeight', autoHeight, hasCustomHeight)}
+                                                </div>
+                                                {(isOverflowX || isOverflowY) && (
+                                                    <div className="text-[10px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-md px-2 py-1.5 leading-snug">
+                                                        ⚠️ 目前總尺寸（{totalUsedWidth.toFixed(1)} × {totalUsedHeight.toFixed(1)} mm）已超出 A4 範圍，列印時邊緣可能被裁切。
+                                                    </div>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                        </div>
+                    </div>
+
+                    {/* 右側預覽區 */}
+                    <div ref={printAreaRef} className="print-area flex-1 overflow-auto p-10 flex flex-col items-center gap-10 bg-transparent relative">
+                        {isCertMode && (
+                            /* ★ 獎狀預覽區浮動縮放工具列 ★ */
+                            <div className="no-print fixed top-4 right-6 z-40 flex items-center gap-1 bg-[#1e293b]/95 backdrop-blur-md text-white px-2 py-1.5 rounded-full shadow-[0_6px_20px_rgba(0,0,0,0.22)] border border-slate-700">
+                                <button
+                                    onClick={handleCertZoomOut}
+                                    disabled={certZoom <= 0.3}
+                                    className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-slate-700 text-slate-200 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+                                    title="縮小預覽 (Zoom Out)"
+                                >
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM13 10H7" /></svg>
+                                </button>
+                                <button
+                                    onClick={handleCertZoomReset}
+                                    className="px-2 py-0.5 rounded-full hover:bg-slate-700 text-xs font-mono font-bold text-sky-300 min-w-[52px] text-center transition-colors"
+                                    title="點擊還原 100% 原始比例"
+                                >
+                                    {Math.round(certZoom * 100)}%
+                                </button>
+                                <button
+                                    onClick={handleCertZoomIn}
+                                    disabled={certZoom >= 2}
+                                    className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-slate-700 text-slate-200 hover:text-white disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
+                                    title="放大預覽 (Zoom In)"
+                                >
+                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0zM10 7v6m3-3H7" /></svg>
+                                </button>
+                                <div className="w-px h-4 bg-slate-600 mx-0.5"></div>
+                                <button
+                                    onClick={handleCertZoomFit}
+                                    className="px-2.5 py-1 rounded-full bg-sky-500/20 hover:bg-sky-500 text-sky-300 hover:text-white text-[11px] font-bold transition-colors whitespace-nowrap"
+                                    title="自動縮放以完整顯示整張獎狀"
+                                >
+                                    符合畫面
+                                </button>
+                                <div className="w-px h-4 bg-slate-600 mx-0.5"></div>
+                                <div className="flex items-center bg-slate-900/90 rounded-full p-0.5 border border-slate-700">
+                                    <button
+                                        onClick={() => setCertPreviewLayout('single')}
+                                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                            certPreviewLayout === 'single'
+                                                ? 'bg-sky-500 text-white shadow-sm'
+                                                : 'text-slate-400 hover:text-white'
+                                        }`}
+                                        title="單欄垂直檢視"
+                                    >
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M4 6h16M4 12h16M4 18h16" /></svg>
+                                        單欄
+                                    </button>
+                                    <button
+                                        onClick={() => {
+                                            setCertPreviewLayout('grid');
+                                            if (certZoom > 0.55 && totalPages > 1) {
+                                                setCertZoom(isLandscape ? 0.35 : 0.4);
+                                            }
+                                        }}
+                                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold flex items-center gap-1 transition-colors whitespace-nowrap ${
+                                            certPreviewLayout === 'grid'
+                                                ? 'bg-sky-500 text-white shadow-sm'
+                                                : 'text-slate-400 hover:text-white'
+                                        }`}
+                                        title="格狀多欄並排預覽"
+                                    >
+                                        <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M4 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM14 5a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-4zM14 15a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z" /></svg>
+                                        格狀
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {isCertMode ? (
+                            /* ★ 獎狀套印預覽區：支援格狀/單欄切換、縮放、拖曳定位、底圖對位與批次套印 ★ */
+                            <div
+                                className={
+                                    certPreviewLayout === 'grid'
+                                        ? 'cert-pages-container w-full flex flex-wrap justify-center items-start gap-x-8 gap-y-12 pt-10'
+                                        : 'cert-pages-container flex flex-col items-center gap-10 pt-8'
+                                }
+                            >
+                                {pages.map((pageSlots, pIndex) => {
+                                    const slot = pageSlots[0];
+                                    const rowData = (excelData.length > 0 && slot && slot.type === 'filled') ? excelData[slot.dIndex] : null;
+                                    return (
+                                        <div
+                                            key={`cert-page-${pIndex}`}
+                                            className="cert-zoom-wrapper relative flex-shrink-0"
+                                            style={{
+                                                width: `calc(${pageWidthMm}mm * ${certZoom})`,
+                                                height: `calc(${pageHeightMm}mm * ${certZoom})`
+                                            }}
+                                        >
+                                            <div
+                                                className={`no-print absolute bg-[#1e293b] text-white font-bold px-2.5 py-0.5 rounded-full text-xs shadow-md border border-slate-700 z-30 ${
+                                                    certPreviewLayout === 'grid' ? '-top-7 left-0' : '-left-12 top-4'
+                                                }`}
+                                            >
+                                                P.{pIndex + 1}
+                                            </div>
+                                            <div
+                                                ref={pIndex === 0 ? firstCertPageRef : null}
+                                                className="print-page cert-zoom-target bg-white shadow-[0_10px_40px_rgba(0,0,0,0.08)] relative overflow-hidden select-none"
+                                                style={{
+                                                    width: `${pageWidthMm}mm`,
+                                                    height: `${pageHeightMm}mm`,
+                                                    boxSizing: 'border-box',
+                                                    transform: `scale(${certZoom})`,
+                                                    transformOrigin: 'top left'
+                                                }}
+                                                onClick={() => setSelectedBlockId(null)}
+                                            >
+                                                {activeBgImage && (
+                                                    <img
+                                                        src={activeBgImage}
+                                                        alt="獎狀對位底圖"
+                                                        className={`${printBgImage ? '' : 'no-print'} absolute inset-0 w-full h-full object-fill pointer-events-none`}
+                                                        style={{ opacity: bgOpacity }}
+                                                        onError={() => {
+                                                            if (pIndex === 0) {
+                                                                Swal.fire({
+                                                                    title: '底圖載入失敗',
+                                                                    text: '請確認圖片網址有效；若為 Google 雲端硬碟連結，請將共用設為「知道連結的任何人均可檢視」。',
+                                                                    icon: 'warning',
+                                                                    toast: true,
+                                                                    position: 'top-end',
+                                                                    showConfirmButton: false,
+                                                                    timer: 3500
+                                                                });
+                                                            }
+                                                        }}
+                                                    />
+                                                )}
+
+                                                {!activeBgImage && pIndex === 0 && (
+                                                    <div
+                                                        className="no-print absolute inset-0 pointer-events-none opacity-25"
+                                                        style={{
+                                                            backgroundImage: 'linear-gradient(to right, #cbd5e1 1px, transparent 1px), linear-gradient(to bottom, #cbd5e1 1px, transparent 1px)',
+                                                            backgroundSize: '10mm 10mm'
+                                                        }}
+                                                    />
+                                                )}
+
+                                                {(config.blocks || []).map((block, bIdx) => {
+                                                    const isVert = (block.writingMode || 'horizontal-tb') === 'vertical-rl';
+                                                    const isSelected = selectedBlockId === block.id || focusedLine === block.id;
+                                                    const isDraggingThis = dragInfo && dragInfo.blockId === block.id;
+                                                    const hasText = (block.text || '').trim() !== '';
+                                                    if (!hasText && pIndex > 0) return null;
+
+                                                    const handleMouseDown = (e) => {
+                                                        if (pIndex !== 0) return;
+                                                        e.stopPropagation();
+                                                        e.preventDefault();
+                                                        setSelectedBlockId(block.id);
+                                                        const pageEl = firstCertPageRef.current;
+                                                        if (!pageEl) return;
+                                                        const rect = pageEl.getBoundingClientRect();
+                                                        const pxPerMm = rect.width / pageWidthMm;
+                                                        setDragInfo({
+                                                            blockId: block.id,
+                                                            startClientX: e.clientX,
+                                                            startClientY: e.clientY,
+                                                            origX: Number(block.x) || 0,
+                                                            origY: Number(block.y) || 0,
+                                                            pxPerMm,
+                                                            maxX: pageWidthMm - 5,
+                                                            maxY: pageHeightMm - 5
+                                                        });
+                                                    };
+
+                                                    return (
+                                                        <div
+                                                            key={block.id}
+                                                            onMouseDown={handleMouseDown}
+                                                            onClick={(e) => { e.stopPropagation(); setSelectedBlockId(block.id); }}
+                                                            className={`ticket-text absolute transition-shadow ${
+                                                                pIndex === 0
+                                                                    ? `cursor-move ${isSelected || isDraggingThis ? 'ring-2 ring-sky-500 bg-sky-500/5 z-30' : 'hover:ring-1 hover:ring-dashed hover:ring-sky-400/70 z-20'}`
+                                                                    : 'z-10'
+                                                            }`}
+                                                            style={{
+                                                                left: `${Number(block.x) || 0}mm`,
+                                                                top: `${Number(block.y) || 0}mm`,
+                                                                ...(isVert
+                                                                    ? { height: `${Number(block.w) || 160}mm`, width: 'auto' }
+                                                                    : { width: `${Number(block.w) || 160}mm` }),
+                                                                fontSize: `${block.size}px`,
+                                                                textAlign: block.align,
+                                                                fontWeight: block.bold ? 'bold' : 'normal',
+                                                                color: block.color || '#000000',
+                                                                writingMode: block.writingMode || 'horizontal-tb',
+                                                                lineHeight: 1.35,
+                                                                minHeight: hasText ? undefined : '10mm'
+                                                            }}
+                                                        >
+                                                            {pIndex === 0 && (isSelected || isDraggingThis) && (
+                                                                <div
+                                                                    className="no-print absolute -top-5 left-0 bg-sky-600 text-white text-[10px] font-sans font-bold px-1.5 py-0.5 rounded shadow whitespace-nowrap pointer-events-none"
+                                                                    style={{ writingMode: 'horizontal-tb' }}
+                                                                >
+                                                                    區塊 {bIdx + 1}｜X:{Number(block.x || 0).toFixed(1)} Y:{Number(block.y || 0).toFixed(1)} mm
+                                                                </div>
+                                                            )}
+                                                            {hasText
+                                                                ? (excelData.length > 0 ? replaceVars(block.text, rowData) : renderPills(block.text, false))
+                                                                : <span className="no-print text-slate-300 text-xs font-sans">（空白區塊 {bIdx + 1}）</span>
+                                                            }
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        ) : (
+                            /* ★ 標籤列印預覽區 ★ */
+                            pages.map((pageSlots, pIndex) => (
+                                <div
+                                    key={`page-${pIndex}`}
+                                    className="print-page bg-white shadow-[0_10px_40px_rgba(0,0,0,0.08)] relative overflow-hidden"
+                                    style={{
+                                        width: '210mm',
+                                        height: '297mm',
+                                        boxSizing: 'border-box',
+                                        padding: `${safeMarginTop}mm ${safeMarginRight}mm ${safeMarginBottom}mm ${safeMarginLeft}mm`,
+                                        display: 'grid',
+                                        gridTemplateColumns: hasCustomWidth ? `repeat(${safeCols}, ${cellWidth}mm)` : `repeat(${safeCols}, minmax(0, 1fr))`,
+                                        gridTemplateRows: hasCustomHeight ? `repeat(${safeRows}, ${cellHeight}mm)` : `repeat(${safeRows}, minmax(0, 1fr))`,
+                                        columnGap: `${safeColGap}mm`,
+                                        rowGap: `${safeRowGap}mm`,
+                                        flexShrink: 0
+                                    }}
+                                >
+                                    <div className="no-print absolute -left-12 top-4 bg-[#1e293b] text-white font-bold px-3 py-1 rounded-full text-sm shadow-md border border-slate-700">P.{pIndex + 1}</div>
+
+                                    {pageSlots.map((slot) => {
+                                        const rowData = (excelData.length > 0 && slot.type === 'filled') ? excelData[slot.dIndex] : null;
+                                        return (
+                                            <div key={slot.id} className="ticket relative w-full h-full flex flex-col justify-center gap-1.5 overflow-hidden box-border" style={{ border: '1px dashed #cbd5e1', padding: '0mm 5mm' }}>
+                                                {slot.type === 'filled' && (
+                                                    <>
+                                                        {(config.blocks || []).map((block) => (
+                                                            (block.text || '').trim() !== '' && (
+                                                                <div key={block.id} className="ticket-text" style={{ fontSize: `${block.size}px`, textAlign: block.align, fontWeight: block.bold ? 'bold' : 'normal', color: block.color || '#000000' }}>
+                                                                    {excelData.length > 0 ? replaceVars(block.text, rowData) : renderPills(block.text, false)}
+                                                                </div>
+                                                            )
+                                                        ))}
+                                                    </>
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+
+                                    {pIndex === 0 && (
+                                        <div
+                                            className="no-print absolute pointer-events-none"
+                                            style={{
+                                                top: `${safeMarginTop}mm`,
+                                                left: `${safeMarginLeft + (safeCols - 1) * (cellWidth + safeColGap)}mm`,
+                                                width: `${cellWidth}mm`,
+                                                height: `${cellHeight}mm`,
+                                                border: '1px solid rgba(239,68,68,0.25)',
+                                                backgroundColor: 'transparent',
+                                                zIndex: 50
+                                            }}
+                                        >
+                                            <div className="absolute top-0 left-0 w-full flex justify-center items-start -mt-0.5">
+                                                <div className="text-red-500 font-bold font-mono text-[11px] bg-white px-1.5 py-[1px] rounded border border-red-200 shadow-sm leading-none flex items-center h-4">
+                                                    {displayWidth}
+                                                </div>
+                                            </div>
+                                            <div className="absolute top-0 right-0 h-full flex justify-end items-center -mr-0.5">
+                                                <div className="text-red-500 font-bold font-mono text-[11px] bg-white px-[2px] py-1.5 rounded border border-red-200 shadow-sm leading-none flex items-center w-4 justify-center" style={{ writingMode: 'vertical-rl' }}>
+                                                    {displayHeight}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+                            ))
+                        )}
+                    </div>
+
+                    {/* 右下角浮動列印按鈕 */}
+                    <button
+                        onClick={handlePrint}
+                        className="no-print fixed bottom-10 right-10 bg-orange-500 hover:bg-orange-600 text-white font-black py-3 px-4 rounded-full shadow-[0_10px_25px_rgba(249,115,22,0.4)] transition-all active:scale-95 hover:scale-105 flex justify-center items-center gap-2 text-[16px] z-50 border border-orange-400/50"
+                    >
+                        <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" /></svg>
+                        共{totalPages}頁
+                    </button>
+
+                    {/* 試算表資料表編輯器彈窗 */}
+                    {isDataModalOpen && (
+                        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/80 backdrop-blur-sm no-print p-4">
+                            <div
+                                className="w-full max-w-5xl h-[88vh] bg-slate-800 rounded-xl shadow-2xl flex flex-col border border-slate-700 overflow-hidden"
+                                onPaste={handleModalPaste}
+                            >
+                                <div className="flex justify-between items-center p-4 border-b border-slate-700 bg-slate-900/50">
+                                    <div className="flex items-center gap-3">
+                                        <h3 className="text-lg font-black text-orange-500 flex items-center gap-2">
+                                            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                <rect x="3" y="3" width="18" height="18" rx="2" strokeWidth="2.5" />
+                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M3 9h18M9 21V9m6 12V9" />
+                                            </svg>
+                                            試算表套印資料編輯器
+                                        </h3>
+                                    </div>
+
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <button
+                                            onClick={handleLoadSampleData}
+                                            className="flex items-center gap-1 text-xs font-bold text-amber-300 hover:text-white bg-amber-500/10 hover:bg-amber-500 px-3 py-1.5 rounded-lg transition-colors border border-amber-500/40"
+                                        >
+                                            載入範例
+                                        </button>
+
+                                        <button
+                                            onClick={() => sheetFileInputRef.current && sheetFileInputRef.current.click()}
+                                            className="flex items-center gap-1.5 text-xs font-bold text-slate-200 hover:text-white bg-slate-700 hover:bg-slate-600 px-3 py-1.5 rounded-lg transition-colors border border-slate-600"
+                                        >
+                                            上傳 Excel / CSV
+                                        </button>
+                                        <input
+                                            ref={sheetFileInputRef}
+                                            type="file"
+                                            accept=".xlsx,.xls,.csv"
+                                            className="hidden"
+                                            onChange={handleUploadExcelFile}
+                                        />
+
+                                        <button
+                                            onClick={() => {
+                                                const targetCol = activeCell ? activeCell.col + 1 : (tempExcelData[0] ? tempExcelData[0].length : 0);
+                                                const newData = tempExcelData.map((row, idx) => {
+                                                    const newRow = [...row];
+                                                    if (idx === 0) newRow.splice(targetCol, 0, `新欄位${row.length + 1}`);
+                                                    else newRow.splice(targetCol, 0, '');
+                                                    return newRow;
+                                                });
+                                                setTempExcelData(newData);
+                                                if (colTimeoutRef.current) clearTimeout(colTimeoutRef.current);
+                                                setHighlightedCol(targetCol);
+                                                colTimeoutRef.current = setTimeout(() => setHighlightedCol(null), 1500);
+                                            }}
+                                            className="flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-white bg-slate-800 hover:bg-blue-600 px-3 py-1.5 rounded-lg transition-colors border border-slate-700 shadow-sm"
+                                        >
+                                            插入欄
+                                        </button>
+
+                                        <button
+                                            onClick={() => {
+                                                const targetRow = activeCell ? activeCell.row + 1 : tempExcelData.length;
+                                                const newData = [...tempExcelData];
+                                                const colCount = newData[0] ? newData[0].length : 1;
+                                                newData.splice(targetRow, 0, Array(colCount).fill(''));
+                                                setTempExcelData(newData);
+                                                if (rowTimeoutRef.current) clearTimeout(rowTimeoutRef.current);
+                                                setHighlightedRow(targetRow);
+                                                rowTimeoutRef.current = setTimeout(() => setHighlightedRow(null), 1500);
+                                            }}
+                                            className="flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-white bg-slate-800 hover:bg-emerald-600 px-3 py-1.5 rounded-lg transition-colors border border-slate-700 shadow-sm"
+                                        >
+                                            插入列
+                                        </button>
+
+                                        <div className="w-px h-6 bg-slate-700 mx-1"></div>
+
+                                        <button onClick={() => setIsDataModalOpen(false)} className="text-slate-400 hover:text-red-400 p-1 rounded-lg transition-colors" title="關閉">
+                                            <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* Google 試算表連結直連列 */}
+                                <div className="px-4 py-2.5 bg-slate-900/80 border-b border-slate-700 flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                                    <input
+                                        type="text"
+                                        value={gsheetUrl}
+                                        onChange={(e) => setGsheetUrl(e.target.value)}
+                                        placeholder="貼上 Google 試算表連結（共用須設為「知道連結的任何人均可檢視」）"
+                                        className="flex-1 bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-emerald-500"
+                                    />
+                                    <input
+                                        type="text"
+                                        value={gsheetName}
+                                        onChange={(e) => setGsheetName(e.target.value)}
+                                        placeholder="分頁名稱 (選填)"
+                                        className="w-full sm:w-32 bg-slate-800 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-emerald-500"
+                                    />
+                                    <button
+                                        onClick={handleFetchGoogleSheet}
+                                        disabled={isLoadingSheet}
+                                        className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap transition-colors"
+                                    >
+                                        {isLoadingSheet ? '讀取中...' : '載入 Google 試算表'}
+                                    </button>
+                                </div>
+
+                                <div className="flex-1 overflow-auto custom-scrollbar p-4 bg-[#0f172a]/50">
+                                    <div className="inline-block min-w-full rounded-lg overflow-hidden border border-slate-700 shadow-sm bg-slate-800">
+                                        <table className="min-w-full table-fixed text-sm text-left">
+                                            <thead className="text-xs text-slate-300 uppercase border-b border-slate-700 sticky top-0 z-10 shadow-sm bg-slate-900">
+                                                <tr>
+                                                    <th className="w-12 px-3 py-3 text-center text-emerald-500 font-black text-sm border-r border-slate-700">#</th>
+                                                    {tempExcelData.length > 0 && tempExcelData[0].map((headerText, cIndex) => (
+                                                        <th key={`header-${cIndex}`} className="px-1 py-1 border-r border-slate-700 font-bold min-w-[120px] bg-slate-900">
+                                                            <input
+                                                                type="text"
+                                                                value={headerText}
+                                                                placeholder="未命名欄位將被刪除"
+                                                                className={`w-full outline-none text-orange-400 placeholder-slate-600 px-2 py-1.5 rounded transition-all duration-700 ring-2 ring-inset font-bold ${
+                                                                    highlightedCol === cIndex
+                                                                        ? 'ring-emerald-500 bg-emerald-500/10'
+                                                                        : 'ring-transparent bg-transparent focus:bg-slate-800'
+                                                                }`}
+                                                                onFocus={() => setActiveCell({ row: 0, col: cIndex })}
+                                                                onChange={(e) => {
+                                                                    const newData = tempExcelData.map(r => [...r]);
+                                                                    newData[0][cIndex] = e.target.value;
+                                                                    setTempExcelData(newData);
+                                                                }}
+                                                            />
+                                                        </th>
+                                                    ))}
+                                                    <th className="w-12 px-2 py-3 text-center text-slate-500 font-bold">操作</th>
+                                                </tr>
+                                            </thead>
+
+                                            <tbody>
+                                                {tempExcelData.slice(1).map((row, rIndex) => (
+                                                    <tr key={`row-${rIndex}`} className="border-b border-slate-700 group hover:bg-slate-750 bg-slate-800 transition-colors">
+                                                        <td className="px-3 py-2 text-center text-emerald-400 font-mono font-bold text-sm border-r border-slate-700 align-middle bg-slate-900/20">
+                                                            {rIndex + 1}
+                                                        </td>
+                                                        {row.map((cellText, cIndex) => (
+                                                            <td key={`cell-${rIndex}-${cIndex}`} className="px-1 py-1 border-r border-slate-700 align-top bg-transparent">
+                                                                <textarea
+                                                                    value={cellText}
+                                                                    rows="1"
+                                                                    className={`w-full outline-none text-white px-2 py-1.5 rounded transition-all duration-700 resize-none overflow-hidden ring-2 ring-inset ${
+                                                                        (highlightedCol === cIndex || highlightedRow === rIndex + 1)
+                                                                            ? 'ring-emerald-500 bg-emerald-500/10'
+                                                                            : 'ring-transparent bg-transparent focus:bg-slate-900'
+                                                                    }`}
+                                                                    style={{ minHeight: '36px' }}
+                                                                    onFocus={() => setActiveCell({ row: rIndex + 1, col: cIndex })}
+                                                                    ref={(el) => {
+                                                                        if (el) {
+                                                                            el.style.height = 'auto';
+                                                                            el.style.height = el.scrollHeight + 'px';
+                                                                        }
+                                                                    }}
+                                                                    onChange={(e) => {
+                                                                        const newData = tempExcelData.map(r => [...r]);
+                                                                        newData[rIndex + 1][cIndex] = e.target.value;
+                                                                        setTempExcelData(newData);
+                                                                    }}
+                                                                />
+                                                            </td>
+                                                        ))}
+                                                        <td className="px-2 py-2 text-center align-middle">
+                                                            <div className="flex items-center justify-center opacity-30 group-hover:opacity-100 transition-opacity">
+                                                                <button
+                                                                    onClick={() => {
+                                                                        const newData = tempExcelData.filter((_, idx) => idx !== rIndex + 1);
+                                                                        setTempExcelData(newData);
+                                                                    }}
+                                                                    className="text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-colors p-1.5 rounded"
+                                                                    title="刪除此列"
+                                                                >
+                                                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                                                                </button>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+
+                                <div className="flex justify-between items-center gap-3 p-4 border-t border-slate-700 bg-slate-900/50">
+                                    <span className="text-[11px] text-slate-400">💡 提示：也可以直接從 Excel 複製範圍後，在此視窗按 Ctrl+V 貼上</span>
+                                    <div className="flex items-center gap-3">
+                                        <button onClick={() => setIsDataModalOpen(false)} className="px-5 py-2 rounded-lg font-bold text-slate-400 hover:text-white hover:bg-slate-700 transition-colors">
+                                            取消
+                                        </button>
+                                        <button onClick={handleSaveModalData} className="px-6 py-2 rounded-lg font-black text-white bg-orange-500 hover:bg-orange-600 shadow-lg shadow-orange-500/30 transition-colors">
+                                            確定
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
